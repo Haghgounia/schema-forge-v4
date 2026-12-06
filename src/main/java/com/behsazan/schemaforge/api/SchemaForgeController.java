@@ -2,6 +2,8 @@ package com.behsazan.schemaforge.api;
 
 import com.behsazan.schemaforge.artifact.ArtifactNamingPolicy;
 import com.behsazan.schemaforge.application.TimestampSemantics;
+import com.behsazan.schemaforge.specification.parser.ea.EaXmiPreflight;
+import com.behsazan.schemaforge.specification.parser.ea.EnterpriseArchitectXmlParser;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.media.ArraySchema;
@@ -19,6 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.List;
 
 /**
@@ -196,6 +199,17 @@ public class SchemaForgeController {
                         file, audit.includeAuditFields(), audit.auditProfile(), platforms,
                         TimestampSemantics.parse(timestampSemantics)),
                 archiveNamingPolicy.archiveFileName(ArtifactNamingPolicy.ArchiveKind.BATCH));
+    }
+
+    /** Read-only XMI preflight. Logical UML models are reportable but not DDL inputs. */
+    @PostMapping(value = "/ea-xml/inspect", consumes = MediaType.MULTIPART_FORM_DATA_VALUE,
+            produces = MediaType.APPLICATION_JSON_VALUE)
+    @Operation(summary = "Inspect EA/XMI structure and distinguish logical UML from physical EA tables")
+    public EaXmiPreflight.Report inspectEaXml(@RequestPart("file") MultipartFile file)
+            throws IOException {
+        try (InputStream input = file.getInputStream()) {
+            return new EnterpriseArchitectXmlParser().inspect(input);
+        }
     }
 
     @PostMapping(value = "/ea-xml", consumes = MediaType.MULTIPART_FORM_DATA_VALUE, produces = "application/zip")

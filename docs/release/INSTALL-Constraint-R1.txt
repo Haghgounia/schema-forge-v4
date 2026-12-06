@@ -1,0 +1,51 @@
+SchemaForge V4 - EA Constraint Consistency R1 (2026-11-14)
+========================================================
+Applies after:
+- EA FK Collision Deterministic Recovery R1 (parser production fix)
+- EA FK Collision Acceptance R2 (test-only update)
+- EA Per-Table Validation Scope R3 (orchestrator scope fix)
+
+This is a DELTA, not a full source distribution.
+It modifies exactly two production Java files:
+  src/main/java/com/behsazan/schemaforge/specification/parser/ea/EnterpriseArchitectXmlParser.java
+  src/main/java/com/behsazan/schemaforge/generation/issue/SqlIssueCatalog.java
+It adds one test, two scripts, evidence and change diffs.
+It does NOT replace EaGenerationOrchestrator.java or R2 FK-collision test.
+
+What changes:
+1. Collapse identical EA UNIQUE constraints on the same ordered columns, with identical deferral options;
+   keep the first source definition, emit EA_DUPLICATE_UNIQUE_KEY_COLLAPSED warning.
+   Contradictory deferral options cause an explicit exception, not a silent rewrite.
+2. If an EA FK's declared target key conflicts with explicit association target columns,
+   select the explicit columns ONLY when the complete column mapping matches the FK
+   source and the target declares a matching PK/UK. Emit a recovery warning.
+   Otherwise omit that FK and publish an ERROR issue; do not guess.
+3. Warn on reused ea_guid across FK operations (EA_FK_OPERATION_GUID_REUSED);
+   NEVER rewrite EA identifiers in the parser.
+
+Installation (Windows CMD):
+  1. Save a backup or commit of your current local changes first.
+  2. Extract this ZIP into a separate staging directory and review patches/EA_Constraint_Consistency_R1.patch.
+  3. From E:\Git\schema-forge, run:
+     git apply --check "E:\Path\To\Staging\patches\EA_Constraint_Consistency_R1.patch"
+     git apply "E:\Path\To\Staging\patches\EA_Constraint_Consistency_R1.patch"
+  4. Copy the test and scripts from the staging directory to the same relative paths
+     in the project. Alternatively, after backup, extract the DELTA directly into project root
+     to overwrite the TWO Java production files as well as add test/scripts/documents.
+
+Acceptance (targeted tests; no docs/samples or distribution fixtures required):
+  cd /d E:\Git\schema-forge
+  call scripts\accept-ea-constraint-consistency-20261114.cmd "D:\Sample-Docs\Enterprise Archicture\Bank_Mellat_Customer_All_EA_FK_Fixed_v0_6.xml"
+
+Then RESTART the backend, regenerate this SAME fixed Customer XMI across all seven DBMS.
+Verify the new ZIP:
+  py -3 scripts\verify-ea-constraint-consistency-20261114.py "D:\Path\To\new-output.zip" --strict-7dbms
+
+Expected: Customer tables=356, columns=2418, FK=573, UK=255,
+4 duplicate-unique warnings, 5 target-mapping recovery warnings,
+18 repeated-GUID warnings, 0 target mapping conflicts,
+all 7 DBMS 356 per-table scripts, 573 FK statements and one run-all each.
+
+Offline Java21 checks done here: 2 production files compiled; 10 regression methods
+passed, Customer 356/2418/573/255, Collateral 26/373/41/46 unchanged.
+Maven and live DBMS acceptance MUST be completed on Windows; not claimed here.

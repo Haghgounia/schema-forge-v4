@@ -5,6 +5,7 @@ import com.behsazan.schemaforge.dialect.DialectFeature;
 import com.behsazan.schemaforge.dialect.NumericMappingStrategy;
 import com.behsazan.schemaforge.domain.model.Column;
 import com.behsazan.schemaforge.domain.model.Index;
+import com.behsazan.schemaforge.domain.model.Table;
 import com.behsazan.schemaforge.domain.valueobject.DataType;
 import com.behsazan.schemaforge.domain.valueobject.Identifier;
 import com.behsazan.schemaforge.domain.valueobject.LengthSemantics;
@@ -54,6 +55,14 @@ public final class OracleDialect implements Dialect {
         return FEATURES;
     }
 
+
+    @Override
+    public void validateTable(Table table) {
+        String reason = OracleTemporalKeyGuard.tableBlockReason(table);
+        if (reason != null) {
+            throw new IllegalArgumentException(reason);
+        }
+    }
 
     @Override
     public String sqlType(Column column) {

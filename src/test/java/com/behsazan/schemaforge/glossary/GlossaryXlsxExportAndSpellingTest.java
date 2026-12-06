@@ -17,6 +17,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 class GlossaryXlsxExportAndSpellingTest {
     @TempDir Path temp;
+    // Shared only by connections inside a single test method; never shared across methods.
+    private final String h2DatabaseName = "sf_xlsx_" + java.util.UUID.randomUUID().toString().replace("-", "");
 
     private GlossaryRepository repository() {
         return new GlossaryRepository(repoDataSource());
@@ -25,8 +27,7 @@ class GlossaryXlsxExportAndSpellingTest {
     private DriverManagerDataSource repoDataSource() {
         var db = new DriverManagerDataSource();
         db.setDriverClassName("org.h2.Driver");
-        db.setUrl("jdbc:h2:file:" + temp.resolve("new-glossary").toAbsolutePath()
-                .toString().replace('\\', '/') + ";DB_CLOSE_ON_EXIT=FALSE");
+        db.setUrl("jdbc:h2:mem:" + h2DatabaseName + ";DB_CLOSE_DELAY=-1");
         db.setUsername("sa");
         db.setPassword("");
         return db;
@@ -49,14 +50,16 @@ class GlossaryXlsxExportAndSpellingTest {
         var mvc = MockMvcBuilders.standaloneSetup(new GlossaryController(
                 repo, new GlossaryExcelImporter(repo), new GlossaryWriteGuard("test-secret")))
                 .setControllerAdvice(new SchemaForgeRestExceptionHandler()).build();
-        byte[] bytes = mvc.perform(get("/api/v1/glossary/export.xlsx"))
-                .andExpect(status().isOk())
-                .andExpect(header().string("Content-Disposition",
-                        containsString("schemaforge-glossary.xlsx")))
-                .andExpect(header().string("Cache-Control", "no-store"))
-                .andReturn().getResponse().getContentAsByteArray();
+        byte[] bytes = TestPhaseProfiler.time("xlsx.mvc.export", () ->
+                mvc.perform(get("/api/v1/glossary/export.xlsx"))
+                        .andExpect(status().isOk())
+                        .andExpect(header().string("Content-Disposition",
+                                containsString("schemaforge-glossary.xlsx")))
+                        .andExpect(header().string("Cache-Control", "no-store"))
+                        .andReturn().getResponse().getContentAsByteArray());
         assertTrue(bytes.length > 1000);
-        try (var excel = new XSSFWorkbook(new ByteArrayInputStream(bytes))) {
+        try (var excel = TestPhaseProfiler.time("xlsx.parseWorkbook",
+                () -> new XSSFWorkbook(new ByteArrayInputStream(bytes)))) {
             assertEquals(2, excel.getNumberOfSheets());
             var entries = excel.getSheet("Glossary");
             assertEquals(5, entries.getPhysicalNumberOfRows()); // header + 4 active entries
@@ -88,17 +91,20 @@ class GlossaryXlsxExportAndSpellingTest {
     void exportDoesNotStopAtTheFirstThousandEntries() throws Exception {
         var repo = repository();
         // This is an XLSX pagination test, not a CRUD throughput test. Preparing 1003
-        // rows via repository.create() would open several separate H2 file connections
-        // per row and made Windows regression spend over 20 minutes in this fixture.
+        // rows via repository.create() would repeatedly initialize JDBC connections
+        // and turn a pagination contract test into an unrelated CRUD throughput test.
         // Import the same CANDIDATE rows in one repository-managed transaction.
         var terms = new java.util.ArrayList<GlossaryImportTerm>(1003);
         for (int i = 0; i < 1003; i++) {
             String key = "TERM" + String.format("%04d", i);
             terms.add(new GlossaryImportTerm(GlossaryTermKind.ATOMIC, key, key, "", ""));
         }
-        assertEquals(1003, repo.importNew(terms, GlossaryTermStatus.CANDIDATE));
-        byte[] bytes = new GlossaryXlsxExporter(repo).export();
-        try (var excel = new XSSFWorkbook(new ByteArrayInputStream(bytes))) {
+        assertEquals(1003, TestPhaseProfiler.time("xlsx.fixture.import1003",
+                () -> repo.importNew(terms, GlossaryTermStatus.CANDIDATE)));
+        byte[] bytes = TestPhaseProfiler.time("xlsx.export1003",
+                () -> new GlossaryXlsxExporter(repo, TestPhaseProfiler.observer()).export());
+        try (var excel = TestPhaseProfiler.time("xlsx.parseWorkbook",
+                () -> new XSSFWorkbook(new ByteArrayInputStream(bytes)))) {
             var sheet = excel.getSheet("Glossary");
             assertEquals(1004, sheet.getPhysicalNumberOfRows());
             assertEquals("TERM0000", sheet.getRow(1).getCell(2).getStringCellValue());

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import OverviewView, {type ProjectSection} from './views/OverviewView';
 import type { ReviewHandoff } from './reviewHandoff';
 import type { Download } from './transport';
@@ -34,6 +34,8 @@ function readRoute(): {section: ProjectSection; tab: GlossarySection} {
 }
 export default function App() {
   const [route, setRoute] = useState(readRoute);
+  const mainRef = useRef<HTMLElement>(null);
+  const previousRoute = useRef(`${route.section}/${route.tab}`);
   const [adminKey, setAdminKey] = useState('');
   const [editorKey, setEditorKey] = useState('');
   const [editId, setEditId] = useState<number|null>(null);
@@ -52,6 +54,13 @@ export default function App() {
     window.addEventListener('hashchange', updateRoute);
     return () => window.removeEventListener('hashchange', updateRoute);
   }, []);
+  useEffect(() => {
+    const nextRoute = `${route.section}/${route.tab}`;
+    if (previousRoute.current !== nextRoute) {
+      previousRoute.current = nextRoute;
+      mainRef.current?.focus({preventScroll: false});
+    }
+  }, [route.section, route.tab]);
   function navigate(section: ProjectSection, tab: GlossarySection = 'terms') {
     const hash = `#/${section}${section === 'glossary' ? `/${tab}` : ''}`;
     if (window.location.hash === hash) { setRoute({section, tab}); return; }
@@ -63,6 +72,9 @@ export default function App() {
   function editTerm(id: number) { setEditId(id); navigate('glossary', 'manage'); }
   const active = route.section;
   return <div className="app-shell" dir="rtl">
+    <button type="button" className="skip-link" onClick={() => mainRef.current?.focus()}>
+      {'\u067e\u0631\u0634 \u0628\u0647 \u0645\u062d\u062a\u0648\u0627\u06cc \u0627\u0635\u0644\u06cc'}
+    </button>
     <header className="app-header"><div className="container header-row">
       <button type="button" className="brand-button" onClick={() => navigate('overview')} aria-label="خانه SchemaForge">
         <span className="brand-symbol" aria-hidden="true">S</span>
@@ -77,7 +89,8 @@ export default function App() {
         aria-current={active === item.id ? 'page' : undefined}
         onClick={() => navigate(item.id)}>{item.title}</button>)}
     </nav></div>
-    <main className="container app-main">
+    <main ref={mainRef} id="main-content" tabIndex={-1} className="container app-main"
+      aria-label={topNav.find(item => item.id === active)?.title}>
       {activeConnection && <div className="message success metadata-active-banner" role="status">
         اتصال Metadata فعال: <strong dir="ltr">{activeConnection.platform.toUpperCase()}</strong>
         {activeConnection.jdbcTarget && <> · <span dir="ltr">{activeConnection.jdbcTarget}</span></>}

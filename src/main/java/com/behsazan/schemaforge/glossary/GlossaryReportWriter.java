@@ -26,6 +26,7 @@ public final class GlossaryReportWriter {
     private final ObjectMapper mapper;
     private final GlossaryScanner scanner = new GlossaryScanner();
     private final GlossaryCandidateRegistrationService registration;
+    private final java.util.function.BiConsumer<String, Long> phaseObserver;
 
     /** Compatibility path for pre-V4.14.5 callers; never writes candidates. */
     public GlossaryReportWriter(GlossaryRepository repository, ObjectMapper mapper) {
@@ -34,9 +35,21 @@ public final class GlossaryReportWriter {
 
     public GlossaryReportWriter(GlossaryRepository repository, ObjectMapper mapper,
                                 GlossaryCandidateRegistrationService registration) {
+        this(repository, mapper, registration, null);
+    }
+
+    /** Optional observation only; existing public constructors remain unchanged. */
+    GlossaryReportWriter(GlossaryRepository repository, ObjectMapper mapper,
+                         GlossaryCandidateRegistrationService registration,
+                         java.util.function.BiConsumer<String, Long> phaseObserver) {
         this.repository = java.util.Objects.requireNonNull(repository);
         this.mapper = java.util.Objects.requireNonNull(mapper);
         this.registration = registration;
+        this.phaseObserver = phaseObserver;
+    }
+
+    private void observe(String phase, long startedNanos) {
+        if (phaseObserver != null) phaseObserver.accept(phase, System.nanoTime() - startedNanos);
     }
 
     /** Captures the currently governed terms once for an individual generation request. */
@@ -46,7 +59,10 @@ public final class GlossaryReportWriter {
 
     public void write(Path output, ArtifactGenerationContext context,
                       List<ArtifactManifestAssembler.ModelInput> models) throws IOException {
+        long phaseStart = System.nanoTime();
         GlossaryLexicon snapshot = repository.approvedLexicon();
+        observe("candidate.stage.lexicon", phaseStart);
+        phaseStart = System.nanoTime();
         List<UnknownGlossaryTerm> unknown = new ArrayList<>();
         int identifierCount = 0;
         for (var model : models) {
@@ -72,6 +88,8 @@ public final class GlossaryReportWriter {
             }
         }
 
+        observe("candidate.stage.scan.classify", phaseStart);
+        phaseStart = System.nanoTime();
         Path reportDir = Files.createDirectories(output.resolve("reports").resolve("glossary"));
         Path csv = reportDir.resolve("unknown-terms.csv");
         StringBuilder rows = new StringBuilder(GlossaryCsv.row(
@@ -84,13 +102,17 @@ public final class GlossaryReportWriter {
         }
         byte[] reportBytes = rows.toString().getBytes(StandardCharsets.UTF_8);
         Files.write(csv, reportBytes);
+        observe("candidate.stage.csv", phaseStart);
         // Registration is after all DBMS outputs are generated. An H2 write
         // cannot change the canonical model or DDL of this same generation.
         GlossaryCandidateRegistrationService.Result registrationResult = null;
+        phaseStart = System.nanoTime();
         if (registration != null && registration.mode() != GlossaryCandidateRegistrationMode.OFF) {
             registrationResult = registration.process(unknown, snapshot,
                     sha256(reportBytes), context.generationId());
         }
+        observe("candidate.stage.registration", phaseStart);
+        phaseStart = System.nanoTime();
         context.ledger().generated(context, ArtifactType.GLOSSARY_REPORT, null,
                 "glossary-unknown-terms", ArtifactPaths.relative(output, csv),
                 "text/csv", "GlossaryReportWriter");
@@ -120,6 +142,7 @@ public final class GlossaryReportWriter {
         }
         Path json = reportDir.resolve("summary.json");
         mapper.writerWithDefaultPrettyPrinter().writeValue(json.toFile(), summary);
+        observe("candidate.stage.summary.ledger", phaseStart);
         context.ledger().generated(context, ArtifactType.GLOSSARY_REPORT, null,
                 "glossary-summary", ArtifactPaths.relative(output, json),
                 "application/json", "GlossaryReportWriter");

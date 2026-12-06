@@ -1,0 +1,22 @@
+SchemaForge V4 EA 7-DBMS Validation Scope - R3 targeted regression fixture correction
+Base: R2 delta already applied (2026-11-14)
+
+Cause of R2 test failure:
+  Column.java rejects ordinalPosition <= 0. The R2 test fixture supplied 0.
+Fix:
+  Test helper table(...) now constructs its sole ID column with ordinalPosition=1.
+  No production Java classes, SQL dialects, UI files, or database data are modified.
+
+Installation:
+  1. Preserve your local work and back up the existing test if locally edited.
+  2. Extract this ZIP into E:\Git\schema-forge and replace the named test file.
+  3. Run:
+       cd /d E:\Git\schema-forge
+       call scripts\accept-ea-validation-scope-20261114.cmd
+
+Acceptance target:
+  Tests run: 6, Failures: 0, Errors: 0, Skipped: 0
+  BUILD SUCCESS
+
+This package corrects the test fixture, not a runtime code failure. Full Maven JUnit
+acceptance on Windows and a newly generated 7-DBMS output ZIP remain required.

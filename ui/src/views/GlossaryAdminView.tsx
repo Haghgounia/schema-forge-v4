@@ -1,3 +1,5 @@
+import FormStatus from '../components/FormStatus';
+import {useConfirmationDialog} from '../components/ConfirmDialog';
 import { useEffect, useState, type FormEvent } from 'react';
 import { glossaryApi } from '../api';
 import type { GlossaryKind, GlossaryStatus, GlossaryTerm, GlossaryTermRequest } from '../types';
@@ -19,6 +21,7 @@ export default function GlossaryAdminView({ adminKey, editId, onSaved }: {
   const [bulkTo, setBulkTo] = useState<GlossaryStatus>('APPROVED');
   const [bulkCode, setBulkCode] = useState('');
   const authorized = Boolean(adminKey);
+  const {ask, dialog} = useConfirmationDialog();
 
   async function getTerm(id: number) {
     setBusy(true); setError(''); setMessage('');
@@ -36,9 +39,9 @@ export default function GlossaryAdminView({ adminKey, editId, onSaved }: {
   async function saveTerm(e: FormEvent<HTMLFormElement>) {
     e.preventDefault(); if (!authorized || busy || !form.english.trim()) return;
     const operation = loaded ? `ویرایش ${loaded.key}` : `ایجاد ${form.english}`;
-    if (form.status !== 'CANDIDATE' && !window.confirm(
+    if (form.status !== 'CANDIDATE' && !await ask(
       'این عملیات وضعیت را بدون ثبت رویداد Review Decision تغییر می‌دهد. برای تصمیم‌گیری ترجیحاً از صف بازبینی استفاده کنید. ادامه می‌دهید؟')) return;
-    if (loaded && form.status !== loaded.status && !window.confirm('تغییر وضعیت مستقیم، تاریخچه تصمیم Steward ایجاد نمی‌کند. ادامه؟')) return;
+    if (loaded && form.status !== loaded.status && !await ask('تغییر وضعیت مستقیم، تاریخچه تصمیم Steward ایجاد نمی‌کند. ادامه؟')) return;
     setBusy(true); setError(''); setMessage('');
     try {
       const output = loaded ? await glossaryApi.update(adminKey, loaded.id, form) : await glossaryApi.create(adminKey, form);
@@ -50,7 +53,7 @@ export default function GlossaryAdminView({ adminKey, editId, onSaved }: {
   }
   async function removeTerm() {
     if (!loaded || !authorized || busy) return;
-    if (!window.confirm(`واژه ${loaded.key} به صورت Soft Delete حذف شود؟ این عملیات از مسیر Review History نمی‌گذرد.`)) return;
+    if (!await ask(`واژه ${loaded.key} به صورت Soft Delete حذف شود؟ این عملیات از مسیر Review History نمی‌گذرد.`)) return;
     setBusy(true); setError(''); setMessage('');
     try {
       await glossaryApi.remove(adminKey, loaded.id);
@@ -62,7 +65,7 @@ export default function GlossaryAdminView({ adminKey, editId, onSaved }: {
   async function importExcel(e: FormEvent<HTMLFormElement>) {
     e.preventDefault(); if (!file || !authorized || busy) return;
     if (!/\.xlsx$/i.test(file.name)) { setError('فایل ورودی باید XLSX باشد.'); return; }
-    if (importStatus !== 'CANDIDATE' && !window.confirm('Import با وضعیت تأیید/رد انجام می‌شود و تاریخچه فردی Steward ایجاد نمی‌کند. ادامه؟')) return;
+    if (importStatus !== 'CANDIDATE' && !await ask('Import با وضعیت تأیید/رد انجام می‌شود و تاریخچه فردی Steward ایجاد نمی‌کند. ادامه؟')) return;
     setBusy(true); setError(''); setMessage('');
     try {
       const outcome = await glossaryApi.importWorkbook(adminKey, file, importStatus);
@@ -75,7 +78,7 @@ export default function GlossaryAdminView({ adminKey, editId, onSaved }: {
     e.preventDefault();
     if (!authorized || busy || bulkCode !== 'BULK' || bulkFrom === bulkTo) return;
     const scope = bulkKind || 'تمام نوع‌ها';
-    if (!window.confirm(`تغییر گروهی همه رکوردهای ${scope} از ${bulkFrom} به ${bulkTo}؟ ممکن است تعداد زیادی رکورد تغییر کند. هیچ رکوردی را به طور جداگانه تأیید نکرده‌اید.`)) return;
+    if (!await ask(`تغییر گروهی همه رکوردهای ${scope} از ${bulkFrom} به ${bulkTo}؟ ممکن است تعداد زیادی رکورد تغییر کند. هیچ رکوردی را به طور جداگانه تأیید نکرده‌اید.`)) return;
     setBusy(true); setError(''); setMessage('');
     try {
       const outcome = await glossaryApi.bulkStatus(adminKey,
@@ -87,6 +90,7 @@ export default function GlossaryAdminView({ adminKey, editId, onSaved }: {
   }
 
   return <section>
+    {dialog}
     <div className="page-heading"><div><h2>مدیریت واژه‌ها</h2>
       <p>ایجاد، ویرایش، حذف نرم، Import Excel و Bulk Status با RESTهای موجود.</p></div></div>
     {!authorized && <p role="status" className="message neutral">برای عملیات مدیریتی ابتدا کلید مدیر Glossary را در نوار دسترسی وارد کنید. جست‌وجو و نمایش جزئیات بدون کلید قابل استفاده است.</p>}
@@ -123,8 +127,8 @@ export default function GlossaryAdminView({ adminKey, editId, onSaved }: {
           {loaded && <button type="button" className="btn danger-outline" disabled={!authorized || busy} onClick={removeTerm}>Soft Delete</button>}
         </div>
       </form>
-      {error && <p role="alert" className="message error">{error}</p>}
-      {message && <p role="status" className="message success">{message}</p>}
+      <FormStatus kind="error" message={error} focusOnError />
+      <FormStatus kind="success" message={message} />
     </div>
     <details className="import-details"><summary>Import فایل Excel (فقط شیت 01_Atomic_Terms)</summary>
       <form className="form-stack" onSubmit={importExcel}>
@@ -151,8 +155,14 @@ export default function GlossaryAdminView({ adminKey, editId, onSaved }: {
             <select value={bulkTo} onChange={e => setBulkTo(e.target.value as GlossaryStatus)}>
               <option value="APPROVED">APPROVED</option><option value="REJECTED">REJECTED</option><option value="CANDIDATE">CANDIDATE</option></select></label>
         </div>
+        <div id="bulk-scope-risk" className="message neutral" role="note" aria-label="دامنه تغییر گروهی">
+          <strong>دامنه عملیاتی:</strong> {bulkKind || 'تمام انواع واژه'} · وضعیت فعلی {bulkFrom} → وضعیت جدید {bulkTo}.
+          <p>تعداد رکوردهای متاثر پیش از اجرا از API موجود قابل پیش‌بینی نیست. این عملیات Review Decision فردی ثبت نمی‌کند و فقط با تأیید صریح اجرا می‌شود.</p>
+        </div>
         <label className="field">برای فعال‌کردن عملیات، عبارت <code dir="ltr">BULK</code> را تایپ کنید
-          <input dir="ltr" value={bulkCode} autoComplete="off" onChange={e => setBulkCode(e.target.value)} placeholder="BULK" /></label>
+          <input dir="ltr" value={bulkCode} autoComplete="off" aria-describedby="bulk-scope-risk"
+            aria-invalid={Boolean(bulkCode && bulkCode !== 'BULK')}
+            onChange={e => setBulkCode(e.target.value)} placeholder="BULK" /></label>
         <div className="form-actions"><button type="submit" className="btn danger-outline" disabled={!authorized || busy || bulkFrom === bulkTo || bulkCode !== 'BULK'}>اجرای تغییر گروهی</button></div>
       </form></details>
   </section>;

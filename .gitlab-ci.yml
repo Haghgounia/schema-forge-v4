@@ -1,0 +1,201 @@
+
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+    - when: never
+
+stages:
+  - build
+  - deploy
+
+build_schema_forge:
+  stage: build
+  image: maven:3.9.11-eclipse-temurin-21
+  tags:
+    - echobank-runner
+  timeout: 45m
+
+  script:
+    - |
+      set -eu
+
+      echo "=== JAVA ==="
+      java -version
+
+      echo "=== MAVEN ==="
+      mvn -version
+
+      echo "=== BUILD ==="
+      mvn -B -ntp clean package -DskipTests
+
+      JAR=target/schema-forge-v4-4.0.1.jar
+
+      test -s "$JAR" || {
+        echo "ERROR: SCHEMA_FORGE_JAR_MISSING"
+        exit 1
+      }
+
+      jar tf "$JAR" > /tmp/schema-forge-jar-entries.txt
+
+      grep -Eq '^BOOT-INF/classes/.+\.class$' \
+        /tmp/schema-forge-jar-entries.txt
+
+      grep -Eq '^BOOT-INF/lib/.+\.jar$' \
+        /tmp/schema-forge-jar-entries.txt
+
+      mkdir -p ci-artifacts
+
+      cp "$JAR" \
+        "ci-artifacts/schema-forge-${CI_COMMIT_SHA}.jar"
+
+      sha256sum \
+        "ci-artifacts/schema-forge-${CI_COMMIT_SHA}.jar"
+
+      echo "SCHEMA_FORGE_BUILD_OK"
+
+  artifacts:
+    expire_in: 3 days
+    paths:
+      - ci-artifacts/schema-forge-*.jar
+
+deploy_schema_forge:
+  stage: deploy
+  image: alpine:3.22
+  tags:
+    - echobank-runner
+
+  timeout: 15m
+  resource_group: schema-forge-deploy-51
+
+  needs:
+    - job: build_schema_forge
+      artifacts: true
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+      when: on_success
+
+  before_script:
+    - apk add --no-cache openssh-client git
+    - |
+      set -eu
+
+      test -s "${SSH_PRIVATE_KEY:-/nonexistent}" || {
+        echo "ERROR: SSH_PRIVATE_KEY_MISSING"
+        exit 1
+      }
+
+      test -s "${SSH_KNOWN_HOSTS:-/nonexistent}" || {
+        echo "ERROR: SSH_KNOWN_HOSTS_MISSING"
+        exit 1
+      }
+
+      mkdir -p "$HOME/.ssh"
+      chmod 700 "$HOME/.ssh"
+
+      awk '{ sub(/\r$/, ""); print }' \
+        "$SSH_PRIVATE_KEY" > "$HOME/.ssh/deploy_key"
+
+      chmod 600 "$HOME/.ssh/deploy_key"
+
+      cp "$SSH_KNOWN_HOSTS" \
+        "$HOME/.ssh/known_hosts"
+
+      chmod 600 "$HOME/.ssh/known_hosts"
+
+      ssh-keygen -y \
+        -f "$HOME/.ssh/deploy_key" > /dev/null
+
+      ssh-keygen -F 10.1.60.51 \
+        -f "$HOME/.ssh/known_hosts" > /dev/null
+
+  script:
+    - |
+      set -eu
+
+      REMOTE="gitdeploy@10.1.60.51"
+      KEY="$HOME/.ssh/deploy_key"
+
+      JAR="ci-artifacts/schema-forge-${CI_COMMIT_SHA}.jar"
+
+      REMOTE_JAR="/opt/echobank-schema-forge-deploy/incoming/schema-forge-${CI_COMMIT_SHA}.jar"
+
+      test -s "$JAR"
+
+      echo "=== CHECK DEV HEAD ==="
+
+      LATEST=$(git ls-remote origin refs/heads/dev |
+        awk '{print $1}')
+
+      test -n "$LATEST"
+
+      if [ "$LATEST" != "$CI_COMMIT_SHA" ]; then
+        echo "ERROR: PIPELINE_SUPERSEDED_BY_NEWER_COMMIT"
+        exit 1
+      fi
+
+      echo "=== SSH CONNECTION ==="
+
+      ssh -i "$KEY" \
+        -o BatchMode=yes \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes \
+        "$REMOTE" \
+        "echo SCHEMA_FORGE_SSH_OK"
+
+      echo "=== TRANSFER JAR ==="
+
+      scp -i "$KEY" \
+        -o BatchMode=yes \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes \
+        "$JAR" \
+        "$REMOTE:$REMOTE_JAR"
+
+      echo "=== VERIFY CHECKSUM ==="
+
+      LOCAL_HASH=$(sha256sum "$JAR" |
+        awk '{print $1}')
+
+      REMOTE_HASH=$(ssh -i "$KEY" \
+        -o BatchMode=yes \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes \
+        "$REMOTE" \
+        "sha256sum '$REMOTE_JAR'" |
+        awk '{print $1}')
+
+      if [ "$LOCAL_HASH" != "$REMOTE_HASH" ]; then
+        echo "ERROR: CHECKSUM_MISMATCH"
+        exit 1
+      fi
+
+      echo "SCHEMA_FORGE_TRANSFER_VERIFIED"
+
+      LATEST=$(git ls-remote origin refs/heads/dev |
+        awk '{print $1}')
+
+      if [ "$LATEST" != "$CI_COMMIT_SHA" ]; then
+        echo "ERROR: PIPELINE_SUPERSEDED_BEFORE_DEPLOY"
+        exit 1
+      fi
+
+      echo "=== DEPLOY ==="
+
+      ssh -i "$KEY" \
+        -o BatchMode=yes \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes \
+        "$REMOTE" \
+        "sudo -n /usr/local/sbin/echobank-deploy-schema-forge ${CI_COMMIT_SHA}"
+
+      echo "=== VERIFY DEPLOYED COMMIT ==="
+
+      ssh -i "$KEY" \
+        -o BatchMode=yes \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes \
+        "$REMOTE" \
+        "test \"\$(readlink /opt/echobank-schema-forge-runtime/current)\" = 'releases/${CI_COMMIT_SHA}' && systemctl is-active --quiet echobank-schema-forge.service && curl -fsS --max-time 5 -o /dev/null http://127.0.0.1:9090/actuator"
+
+      echo "SCHEMA_FORGE_AUTO_DEPLOY_COMPLETED"

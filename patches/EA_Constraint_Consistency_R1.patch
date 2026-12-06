@@ -1,0 +1,205 @@
+--- a/src/main/java/com/behsazan/schemaforge/specification/parser/ea/EnterpriseArchitectXmlParser.java
++++ b/src/main/java/com/behsazan/schemaforge/specification/parser/ea/EnterpriseArchitectXmlParser.java
+@@ -984,14 +984,45 @@
+                     Identifier.of(primaryKey.name()), identifiers(primaryKey.parameters()),
+                     truthy(tag(primaryKey.tags(), "deferrable")),
+                     truthy(tag(primaryKey.tags(), "initiallyDeferred"))));
+         }
+ 
++        // A native EA model may define two UNIQUE operations for the same
++        // ordered column set. The canonical naming policy derives names from
++        // columns, not the EA operation name, so emitting both would generate
++        // two physically identical constraints in every SQL dialect.
++        Map<String, EaOperation> uniqueByColumnSignature = new LinkedHashMap<>();
++        warnReusedFkOperationGuids(eaTable, warnings);
+         for (EaOperation operation : eaTable.operations()) {
+             OperationKind kind = operationKind(operation);
+             switch (kind) {
+-                case UNIQUE_KEY -> addUniqueKey(builder, operation);
++                case UNIQUE_KEY -> {
++                    if (operation.parameters().isEmpty()) continue;
++                    String signature = operation.parameters().stream()
++                            .map(parameter -> parameter.name().toUpperCase(java.util.Locale.ROOT))
++                            .collect(java.util.stream.Collectors.joining(","));
++                    EaOperation prior = uniqueByColumnSignature.putIfAbsent(signature, operation);
++                    if (prior == null) {
++                        addUniqueKey(builder, operation);
++                    } else if (truthy(tag(prior.tags(), "deferrable"))
++                            == truthy(tag(operation.tags(), "deferrable"))
++                            && truthy(tag(prior.tags(), "initiallyDeferred"))
++                            == truthy(tag(operation.tags(), "initiallyDeferred"))) {
++                        warnings.add("EA_DUPLICATE_UNIQUE_KEY_COLLAPSED|table=" + eaTable.name()
++                                + "|kept=" + prior.name()
++                                + "|duplicate=" + operation.name()
++                                + "|columns=" + signature);
++                    } else {
++                        // Two differing enforcement policies cannot be safely
++                        // collapsed or rendered with the same physical name.
++                        throw new IllegalArgumentException(
++                                "EA_UNIQUE_KEY_DEFINITION_CONFLICT|table=" + eaTable.name()
++                                + "|first=" + prior.name()
++                                + "|second=" + operation.name()
++                                + "|columns=" + signature);
++                    }
++                }
+                 case INDEX, UNIQUE_INDEX -> addIndex(builder, operation, kind == OperationKind.UNIQUE_INDEX);
+                 case CHECK -> addCheck(builder, eaTable, operation, warnings);
+                 case FOREIGN_KEY -> addForeignKey(
+                         builder, eaTable, operation, tablesById,
+                         associationBySourceOperation, warnings);
+@@ -1025,10 +1056,32 @@
+             return;
+         }
+         builder.addCheck(new CheckConstraint(Identifier.of(operation.name()), expression));
+     }
+ 
++    /** Report, but never rewrite, EA GUIDs reused by distinct FK operations. */
++    private static void warnReusedFkOperationGuids(EaTable table, List<String> warnings) {
++        Map<String, List<EaOperation>> byGuid = new LinkedHashMap<>();
++        for (EaOperation operation : table.operations()) {
++            if (operationKind(operation) != OperationKind.FOREIGN_KEY) continue;
++            String guid = tag(operation.tags(), "ea_guid");
++            if (guid == null || guid.isBlank()) continue;
++            byGuid.computeIfAbsent(guid.toUpperCase(java.util.Locale.ROOT),
++                            ignored -> new ArrayList<>())
++                    .add(operation);
++        }
++        for (Map.Entry<String, List<EaOperation>> entry : byGuid.entrySet()) {
++            if (entry.getValue().size() < 2) continue;
++            warnings.add("EA_FK_OPERATION_GUID_REUSED|table=" + table.name()
++                    + "|eaGuid=" + entry.getKey()
++                    + "|foreignKeys=" + entry.getValue().stream()
++                            .map(operation -> operation.name() + "["
++                                    + String.join(",", operationColumns(operation)) + "]")
++                            .collect(java.util.stream.Collectors.joining(",")));
++        }
++    }
++
+     private static void addUniqueKey(Table.Builder builder, EaOperation operation) {
+         if (operation.parameters().isEmpty()) return;
+         builder.addUniqueKey(new UniqueKey(
+                 Identifier.of(operation.name()),
+                 identifiers(operation.parameters()),
+@@ -1076,23 +1129,62 @@
+         if (localColumns.isEmpty()) {
+             localColumns = association.columnPairs().stream().map(ColumnPair::source).toList();
+         }
+ 
+         List<String> referencedColumns = List.of();
++        EaOperation declaredTargetKey = null;
+         if (target != null) {
+-            EaOperation targetOperation = target.operations().stream()
++            declaredTargetKey = target.operations().stream()
+                     .filter(candidate -> candidate.name().equalsIgnoreCase(association.targetOperation()))
+                     .findFirst().orElse(null);
+-            if (targetOperation != null) {
+-                referencedColumns = targetOperation.parameters().stream().map(EaParameter::name).toList();
+-            }
++            if (declaredTargetKey != null) {
++                referencedColumns = operationColumns(declaredTargetKey);
++            }
++        }
++        List<String> pairTargetColumns = association.columnPairs().stream()
++                .map(ColumnPair::target)
++                .filter(value -> value != null && !value.isBlank())
++                .toList();
++        if (declaredTargetKey != null && !referencedColumns.isEmpty()
++                && !pairTargetColumns.isEmpty()
++                && !sameColumns(referencedColumns, pairTargetColumns)) {
++            // The connector's explicit source->target columns contradict the
++            // named target operation (commonly DST=PK_... on an EA FK that
++            // actually points to a UK). Recover ONLY if the complete pair map
++            // agrees with the FK source operation and targets a declared PK/UK.
++            List<String> pairSourceColumns = association.columnPairs().stream()
++                    .map(ColumnPair::source).toList();
++            EaOperation matchingTargetKey = null;
++            if (target != null && sameColumns(localColumns, pairSourceColumns)
++                    && pairTargetColumns.size() == localColumns.size()) {
++                matchingTargetKey = target.operations().stream()
++                        .filter(candidate -> operationKind(candidate) == OperationKind.PRIMARY_KEY
++                                || operationKind(candidate) == OperationKind.UNIQUE_KEY)
++                        .filter(candidate -> sameColumns(
++                                operationColumns(candidate), pairTargetColumns))
++                        .findFirst().orElse(null);
++            }
++            if (matchingTargetKey == null) {
++                warnings.add("EA_FK_TARGET_KEY_MAPPING_CONFLICT|table=" + eaTable.name()
++                        + "|foreignKey=" + operation.name()
++                        + "|target=" + targetName
++                        + "|declaredTargetKey=" + association.targetOperation()
++                        + "|declaredColumns=" + String.join(",", referencedColumns)
++                        + "|associationColumns=" + String.join(",", pairTargetColumns));
++                return; // Fail closed: never guess or render an invalid FK.
++            }
++            warnings.add("EA_FK_TARGET_KEY_MAPPING_RECOVERED|table=" + eaTable.name()
++                    + "|foreignKey=" + operation.name()
++                    + "|target=" + targetName
++                    + "|declaredTargetKey=" + association.targetOperation()
++                    + "|declaredColumns=" + String.join(",", referencedColumns)
++                    + "|associationColumns=" + String.join(",", pairTargetColumns)
++                    + "|matchedKey=" + matchingTargetKey.name());
++            referencedColumns = pairTargetColumns;
+         }
+         if (referencedColumns.isEmpty()) {
+-            referencedColumns = association.columnPairs().stream()
+-                    .map(ColumnPair::target)
+-                    .filter(value -> value != null && !value.isBlank())
+-                    .toList();
++            referencedColumns = pairTargetColumns;
+         }
+         if (referencedColumns.isEmpty() && target != null && !localColumns.isEmpty()) {
+             int localArity = localColumns.size();
+             List<EaOperation> targetPrimaryKeys = target.operations().stream()
+                     .filter(candidate -> operationKind(candidate) == OperationKind.PRIMARY_KEY)
+--- a/src/main/java/com/behsazan/schemaforge/generation/issue/SqlIssueCatalog.java
++++ b/src/main/java/com/behsazan/schemaforge/generation/issue/SqlIssueCatalog.java
+@@ -100,10 +100,49 @@
+                 String message = "Legacy default was normalized from source evidence"
+                         + "; raw=" + values.getOrDefault("raw", "")
+                         + "; normalized=" + values.getOrDefault("normalized", "")
+                         + "; reason=" + values.getOrDefault("reason", "UNKNOWN") + ".";
+                 target.add(new ValidationIssue("INFO", "LEGACY_DEFAULT_NORMALIZED", path, message));
++            } else if (warning.startsWith("EA_DUPLICATE_UNIQUE_KEY_COLLAPSED|")) {
++                Map<String, String> values = parseWarning(warning);
++                String table = values.getOrDefault("table", "UNKNOWN");
++                String path = "tables." + table + ".uniqueKeys."
++                        + values.getOrDefault("kept", "UNKNOWN");
++                target.add(new ValidationIssue("WARNING", "EA_DUPLICATE_UNIQUE_KEY_COLLAPSED", path,
++                        "Equivalent Enterprise Architect UNIQUE operations on the same columns "
++                                + "were safely collapsed to a single physical constraint; kept="
++                                + values.getOrDefault("kept", "") + "; duplicate="
++                                + values.getOrDefault("duplicate", "") + "; columns="
++                                + values.getOrDefault("columns", "") + "."));
++            } else if (warning.startsWith("EA_FK_TARGET_KEY_MAPPING_RECOVERED|")) {
++                Map<String, String> values = parseWarning(warning);
++                String table = values.getOrDefault("table", "UNKNOWN");
++                String foreignKey = values.getOrDefault("foreignKey", "UNKNOWN");
++                target.add(new ValidationIssue("WARNING", "EA_FK_TARGET_KEY_MAPPING_RECOVERED",
++                        "tables." + table + ".foreignKeys." + foreignKey,
++                        "EA target operation disagreed with explicit association target columns. "
++                                + "The columns resolve to a declared target PK/UK, so the explicit "
++                                + "mapping was used; target=" + values.getOrDefault("target", "")
++                                + "; declaredTargetKey=" + values.getOrDefault("declaredTargetKey", "")
++                                + "; matchedKey=" + values.getOrDefault("matchedKey", "") + "."));
++            } else if (warning.startsWith("EA_FK_TARGET_KEY_MAPPING_CONFLICT|")) {
++                Map<String, String> values = parseWarning(warning);
++                String table = values.getOrDefault("table", "UNKNOWN");
++                String foreignKey = values.getOrDefault("foreignKey", "UNKNOWN");
++                target.add(new ValidationIssue("ERROR", "EA_FK_TARGET_KEY_MAPPING_CONFLICT",
++                        "tables." + table + ".foreignKeys." + foreignKey,
++                        "EA explicit FK target mapping conflicts with the declared target operation "
++                                + "and does not resolve to a target PK/UK. The physical FK was omitted; target="
++                                + values.getOrDefault("target", "") + "."));
++            } else if (warning.startsWith("EA_FK_OPERATION_GUID_REUSED|")) {
++                Map<String, String> values = parseWarning(warning);
++                String table = values.getOrDefault("table", "UNKNOWN");
++                target.add(new ValidationIssue("WARNING", "EA_FK_OPERATION_GUID_REUSED",
++                        "tables." + table + ".foreignKeys",
++                        "Distinct EA FK operations reuse one ea_guid; source identity must be corrected in EA, "
++                                + "not rewritten silently. eaGuid=" + values.getOrDefault("eaGuid", "")
++                                + "; foreignKeys=" + values.getOrDefault("foreignKeys", "") + "."));
+             } else if (warning.startsWith("EA_FK_ASSOCIATION_CONFLICT|")) {
+                 Map<String, String> values = parseWarning(warning);
+                 String table = values.getOrDefault("table", "UNKNOWN");
+                 String foreignKey = values.getOrDefault("foreignKey", "UNKNOWN");
+                 String path = "tables." + table + ".foreignKeys." + foreignKey;

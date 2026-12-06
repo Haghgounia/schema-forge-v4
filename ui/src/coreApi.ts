@@ -7,6 +7,25 @@ export const PLATFORMS = [
 ] as const;
 
 export type GenerationSource = 'word' | 'legacy-word' | 'legacy-word/zip' | 'zip' | 'ea-xml';
+export type EaXmiPreflightReport = {
+  contract: 'schemaforge-ea-xmi-preflight/v1';
+  modelKind: 'EA_PHYSICAL' | 'LOGICAL_UML_NONPHYSICAL' | 'NO_EA_PHYSICAL_TABLES';
+  xmiVersion: string;
+  exporter: string;
+  modelName: string;
+  umlClassCount: number;
+  umlPropertyCount: number;
+  umlConstraintCount: number;
+  umlAssociationCount: number;
+  physicalTableCount: number;
+  /** Additive P0-R3 preflight field; absent only when talking to an older backend. */
+  logicalTableCount?: number;
+  oracleTypeCommentCount: number;
+  naturalLanguageRuleCount: number;
+  eaExtensionPresent: boolean;
+  canAttemptDdlGeneration: boolean;
+  recommendation: string;
+};
 export type AuditFields = 'source' | 'created-updated' | 'created-last-modified' | 'none';
 export type TimestampSemantics = 'source' | 'without-time-zone' | 'with-time-zone' | 'with-local-time-zone';
 export type GenerationInput = {
@@ -36,6 +55,13 @@ export function parseSelectedTableNames(raw: string): string[] {
 }
 
 export const coreApi = {
+  /** Metadata-only inspection; never asks the server to generate SQL. */
+  inspectEaXml: (file: File) => {
+    const sizeError = generationUploadError(file.size);
+    if (sizeError) throw new Error(sizeError);
+    return fetchJson<EaXmiPreflightReport>('/api/v1/generate/ea-xml/inspect',
+      { method: 'POST', body: uploadForm(file) });
+  },
   generate: (input: GenerationInput) => {
     const sizeError = generationUploadError(input.file.size);
     if (sizeError) throw new Error(sizeError);

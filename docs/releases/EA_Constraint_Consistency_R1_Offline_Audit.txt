@@ -1,0 +1,33 @@
+2026-11-14 - Offline Java 21 smoke / targeted regression
+=====================================================
+Compiler: openjdk version 21.0.12.1
+Parser + SqlIssueCatalog compiled successfully (javac --release 21).
+
+Fixed Customer All EA FK Fixed v0_6:
+ TABLES=356 COLUMNS=2418 FKS=573 UNIQUE=255
+ WARNINGS={EA_DUPLICATE_UNIQUE_KEY_COLLAPSED=4,
+           EA_FK_OPERATION_GUID_REUSED=18,
+           EA_FK_TARGET_KEY_MAPPING_RECOVERED=5}
+ Validation catalog: 4 WARN + 18 WARN + 5 WARN; zero parser ERROR
+ 5 explicit PARTY_ID -> PERSONS/ORGANIZATIONS.PARTY_ID target mappings recovered
+ ALL_FK_RAW_TYPE_MISMATCHES=0
+ 5 new test methods passed; 5 prior FK name/recovery test methods passed
+
+Collateral EA:
+ TABLES=26 COLUMNS=373 FKS=41 UNIQUE=46
+ WARNINGS={}
+
+Previous Matched Customer EA:
+ TABLES=356 COLUMNS=2418 FKS=540 UNIQUE=255
+ Name collision warnings preserved=40; target mapping recoveries=5
+
+Scope: Offline only. No Maven project-wide test, no 7-DBMS regeneration
+and no live database executed in this environment.
+Exact full-model delta compared to prior R1 parser:
+ - FK count remains 573. Exactly five existing FK referenced-column lists
+   change (PERSON_ID/ORGANIZATION_ID -> PARTY_ID); no FK added or removed.
+ - UNIQUE count 259 -> 255. Four duplicated logical UNIQUE definitions collapse.
+ - Physical names for the four formerly colliding UNIQUE constraints naturally
+   lose their collision hash suffix under LogicalObjectNamingPolicy:
+   e.g., UK_PERSONS_PARTY_ID_29EA5A52 -> UK_PERSONS_PARTY_ID.
+ - All other FK signatures and UNIQUE definitions stay unchanged.

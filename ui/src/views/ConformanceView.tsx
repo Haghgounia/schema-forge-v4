@@ -1,3 +1,4 @@
+import FormStatus from '../components/FormStatus';
 import {useEffect, useState, type FormEvent} from 'react';
 import {coreApi, parseSelectedTableNames, type SelectedAuditPlan, type SelectedAuditResult, type SelectedAuditTarget} from '../coreApi';
 import type {ActiveMetadataConnection} from '../connectionApi';
@@ -46,6 +47,9 @@ export default function ConformanceView({activeConnection, onGoConnections, conn
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [error, setError] = useState('');
   const [planError, setPlanError] = useState('');
+  const [severityFilter, setSeverityFilter] = useState('ALL');
+  const [familyFilter, setFamilyFilter] = useState('ALL');
+  const [findingQuery, setFindingQuery] = useState('');
 
   useEffect(() => {
     let stale = false;
@@ -68,7 +72,7 @@ export default function ConformanceView({activeConnection, onGoConnections, conn
     return () => {stale = true;};
   }, [activeConnection?.token, activeConnection?.platform]);
 
-  function invalidateReview() {setAcknowledged(false); setResult(null); setError('');}
+  function invalidateReview() {setAcknowledged(false); setResult(null); setError(''); setSeverityFilter('ALL'); setFamilyFilter('ALL'); setFindingQuery('');}
   async function audit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setError(''); setResult(null);
     if (!activeConnection?.token || !plan || !plan.readOnly || !acknowledged) {
@@ -98,11 +102,21 @@ export default function ConformanceView({activeConnection, onGoConnections, conn
           requestedTables.some((name, index) => name.toUpperCase() !== received.requestedTables?.[index].toUpperCase()))) {
         throw new Error('تعداد یا هویت جدول‌های ممیزی‌شده با لیست درخواستی مطابقت ندارد.');
       }
+      setSeverityFilter('ALL'); setFamilyFilter('ALL'); setFindingQuery('');
       setResult(received);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ممیزی انجام نشد؛ اتصال و سطح دسترسی را بررسی کنید.');
     } finally {setBusy(false);}
   }
+  const findings = result?.report.findings ?? [];
+  const severities = Array.from(new Set(findings.map(item => item.severity))).sort();
+  const families = Array.from(new Set(findings.map(item => item.ruleFamily))).sort();
+  const normalizedFindingQuery = findingQuery.trim().toLocaleLowerCase();
+  const visibleFindings = findings.filter(item =>
+    (severityFilter === 'ALL' || item.severity === severityFilter) &&
+    (familyFilter === 'ALL' || item.ruleFamily === familyFilter) &&
+    (!normalizedFindingQuery || [item.code, item.path, item.message, item.ruleFamily]
+      .some(value => value.toLocaleLowerCase().includes(normalizedFindingQuery))));
   function downloadJson() {
     if (!result) return;
     saveDownload({blob: new Blob([JSON.stringify(result, null, 2)], {type:'application/json'}),
@@ -132,7 +146,7 @@ export default function ConformanceView({activeConnection, onGoConnections, conn
         </>}
       </section>
 
-      <form className="panel content-panel form-stack" onSubmit={audit} aria-label="تعریف محدوده و اجرای ممیزی">
+      <form className="panel content-panel form-stack" onSubmit={audit} aria-busy={busy} aria-label="تعریف محدوده و اجرای ممیزی">
         <h3>۲. محدوده ممیزی</h3>
         <div className="form-grid">
           <label className="field">محدوده
@@ -154,11 +168,11 @@ export default function ConformanceView({activeConnection, onGoConnections, conn
               onChange={e => {setTable(e.target.value); invalidateReview();}} placeholder="ACCOUNTS" />
           </label>}
           {scope === 'tables' && <label className="field grow">لیست Tableها <span className="required">*</span>
-            <textarea dir="ltr" rows={9} required value={tableList}
+            <textarea dir="ltr" rows={9} required value={tableList} aria-describedby="audit-table-list-help audit-table-list-count"
               onChange={e => {setTableList(e.target.value); invalidateReview();}}
               placeholder={'FCE_CALC_ITEM\nFCE_TARIFF_VERSION\nFCE_CHANGE_REQUEST'} />
-            <small>هر خط یک جدول؛ جداکننده کاما یا سمی‌کالن نیز پذیرفته می‌شود. حداکثر ۱۰۰ نام.</small>
-            <small>تعداد جدول‌های یکتا: {parseSelectedTableNames(tableList).length}</small>
+            <small id="audit-table-list-help">هر خط یک جدول؛ جداکننده کاما یا سمی‌کالن نیز پذیرفته می‌شود. حداکثر ۱۰۰ نام.</small>
+            <small id="audit-table-list-count">تعداد جدول‌های یکتا: {parseSelectedTableNames(tableList).length}</small>
           </label>}
         </div>
         {plan?.target.verifiedSchema && schema.trim().toUpperCase() !== plan.target.verifiedSchema.toUpperCase() &&
@@ -186,7 +200,7 @@ export default function ConformanceView({activeConnection, onGoConnections, conn
         <div className="form-actions"><button className="btn primary" type="submit"
           disabled={busy || !plan?.readOnly || !acknowledged || !schema.trim() || (scope === 'table' && !table.trim()) || (scope === 'tables' && (parseSelectedTableNames(tableList).length < 1 || parseSelectedTableNames(tableList).length > 100))}>
           {busy ? 'در حال خواندن و ممیزی متادیتا…' : 'اجرای ممیزی فقط‌خواندنی'}</button></div>
-        {error && <p className="message error" role="alert">{error}</p>}
+        <FormStatus kind="error" message={error} focusOnError />
       </form>
     </>}
 
@@ -213,12 +227,36 @@ export default function ConformanceView({activeConnection, onGoConnections, conn
             <span>{item.findingCount} یافته · {item.errorCount} خطا · {item.warningCount} هشدار</span>
           </div>)}
         </div>}
-        {result.report.findings?.length > 0 ? <div className="table-scroll"><table>
+        {findings.length > 0 && <section className="audit-finding-filters" aria-label="فیلتر یافته‌های ممیزی">
+          <div className="form-grid">
+            <label className="field">شدت یافته
+              <select value={severityFilter} onChange={event => setSeverityFilter(event.target.value)}>
+                <option value="ALL">همه شدت‌ها</option>
+                {severities.map(value => <option key={value} value={value}>{value}</option>)}
+              </select>
+            </label>
+            <label className="field">خانواده قاعده
+              <select value={familyFilter} onChange={event => setFamilyFilter(event.target.value)}>
+                <option value="ALL">همه خانواده‌ها</option>
+                {families.map(value => <option key={value} value={value}>{value}</option>)}
+              </select>
+            </label>
+            <label className="field grow">جست‌وجو در کد، مسیر یا پیام
+              <input type="search" value={findingQuery} onChange={event => setFindingQuery(event.target.value)}
+                placeholder="Rule code / Object path / Message" />
+            </label>
+          </div>
+          <div className="toolbar"><span className="small muted" role="status">نمایش {visibleFindings.length.toLocaleString('fa-IR')} از {findings.length.toLocaleString('fa-IR')} یافته؛ فیلترها فقط در مرورگر اعمال می‌شوند.</span>
+            <button type="button" className="btn secondary" disabled={severityFilter === 'ALL' && familyFilter === 'ALL' && !findingQuery}
+              onClick={() => {setSeverityFilter('ALL'); setFamilyFilter('ALL'); setFindingQuery('');}}>پاک‌کردن فیلترها</button></div>
+        </section>}
+        {findings.length > 0 ? <div className="table-scroll" role="region" tabIndex={0} aria-label="Audit findings table"><table>
+          <caption className="sr-only">Audit findings: severity, rule family, code, object path and message</caption>
           <thead><tr><th>شدت</th><th>خانواده</th><th>کد</th><th>مسیر</th><th>پیام</th></tr></thead>
-          <tbody>{result.report.findings.map((finding, index) => <tr key={index}>
+          <tbody>{visibleFindings.map((finding, index) => <tr key={index}>
             <td>{finding.severity}</td><td dir="ltr">{finding.ruleFamily}</td><td dir="ltr">{finding.code}</td>
-            <td dir="ltr">{finding.path}</td><td>{finding.message}</td></tr>)}</tbody>
-        </table></div> : <p className="small muted">برای آبجکت‌های قابل مشاهده، یافته‌ای ثبت نشده است.</p>}
+            <td dir="ltr">{finding.path}</td><td dir="auto">{finding.message}</td></tr>)}</tbody>
+        </table>{visibleFindings.length === 0 && <p className="message neutral" role="status">یافته‌ای مطابق فیلترهای انتخاب‌شده وجود ندارد.</p>}</div> : <p className="small muted">برای آبجکت‌های قابل مشاهده، یافته‌ای ثبت نشده است.</p>}
       </div>
     </section>}
   </section>;

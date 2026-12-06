@@ -44,7 +44,7 @@ public final class GenerationSummaryReportWriter {
             ArtifactGenerationContext context,
             DatabaseSchema schema,
             Set<DatabasePlatform> platforms) throws IOException {
-        return write(output, context, List.of(schema), platforms, Map.of(), null);
+        return write(output, context, List.of(schema), platforms, Map.of(), null, Map.of());
     }
 
     public Path write(
@@ -54,11 +54,39 @@ public final class GenerationSummaryReportWriter {
             Set<DatabasePlatform> platforms,
             Map<String, String> requestFacts,
             ArtifactRequestStatus requestedStatus) throws IOException {
+        return write(output, context, schemas, platforms, requestFacts, requestedStatus, Map.of());
+    }
+
+    /** EA-specific scope-aware parity evidence; older document/batch callers remain unchanged. */
+    public Path write(
+            Path output,
+            ArtifactGenerationContext context,
+            List<DatabaseSchema> schemas,
+            Set<DatabasePlatform> platforms,
+            Map<String, String> requestFacts,
+            ArtifactRequestStatus requestedStatus,
+            Map<DatabasePlatform, SchemaParityAssessment> parityAssessments) throws IOException {
+        return write(output, context, schemas, platforms, requestFacts, requestedStatus,
+                parityAssessments, Map.of());
+    }
+
+    /** Adds independent Oracle dialect evidence without changing legacy summary callers. */
+    public Path write(
+            Path output,
+            ArtifactGenerationContext context,
+            List<DatabaseSchema> schemas,
+            Set<DatabasePlatform> platforms,
+            Map<String, String> requestFacts,
+            ArtifactRequestStatus requestedStatus,
+            Map<DatabasePlatform, SchemaParityAssessment> parityAssessments,
+            Map<DatabasePlatform, OracleDialectPreflight.Result> oraclePreflights) throws IOException {
+        Objects.requireNonNull(oraclePreflights, "oraclePreflights must not be null");
         Objects.requireNonNull(output, "output must not be null");
         Objects.requireNonNull(context, "context must not be null");
         Objects.requireNonNull(schemas, "schemas must not be null");
         Objects.requireNonNull(platforms, "platforms must not be null");
         Objects.requireNonNull(requestFacts, "requestFacts must not be null");
+        Objects.requireNonNull(parityAssessments, "parityAssessments must not be null");
 
         List<ArtifactDescriptor> descriptors = context.ledger().snapshot();
         List<TableRef> extractedTables = schemas.stream()
@@ -89,7 +117,8 @@ public final class GenerationSummaryReportWriter {
             for (DatabasePlatform platform : DatabasePlatform.values()) {
                 if (!platforms.contains(platform)) continue;
                 blank(report);
-                appendPlatformSection(report, platform, extractedTables, descriptors);
+                appendPlatformSection(report, platform, extractedTables, descriptors,
+                        parityAssessments.get(platform), oraclePreflights.get(platform));
             }
         }
 
@@ -112,7 +141,9 @@ public final class GenerationSummaryReportWriter {
             StringBuilder report,
             DatabasePlatform platform,
             List<TableRef> extractedTables,
-            List<ArtifactDescriptor> descriptors) {
+            List<ArtifactDescriptor> descriptors,
+            SchemaParityAssessment parity,
+            OracleDialectPreflight.Result oraclePreflight) {
         line(report, platform.name());
         line(report, "-".repeat(platform.name().length()));
 
@@ -168,6 +199,39 @@ public final class GenerationSummaryReportWriter {
             section(report, "Unknown Tables", '-');
             appendTableList(report, unknown);
         }
+        if (parity != null) {
+            blank(report);
+            section(report, "Schema Parity (evaluated table scope only)", '-');
+            field(report, "Parity Status", parity.status());
+            field(report, "Parity Scope", SchemaParityAssessment.SCOPE);
+            field(report, "Diff Coverage", SchemaParityAssessment.COVERAGE);
+            field(report, "Matched in Scope", Long.toString(parity.count(
+                    SchemaParityAssessment.DriftStatus.NO_DETECTED_DIFF)));
+            field(report, "Drifted Tables", Long.toString(parity.count(
+                    SchemaParityAssessment.DriftStatus.DRIFT_DETECTED)));
+            field(report, "Missing Live Tables", Long.toString(parity.count(
+                    SchemaParityAssessment.DriftStatus.LIVE_TABLE_MISSING)));
+            field(report, "Not Evaluated", Long.toString(parity.requestedTables() - parity.recordedTables()
+                    + parity.count(SchemaParityAssessment.DriftStatus.NOT_EVALUATED)));
+            field(report, "Blocked Migrations", Long.toString(parity.blockedMigrations()));
+            field(report, "Full Schema Parity", "NOT_EVALUATED");
+            field(report, "Sequence Parity", "NOT_EVALUATED");
+            field(report, "Out-of-Model Tables", "NOT_INVENTORIED");
+        }
+        if (oraclePreflight != null) {
+            blank(report);
+            section(report, "Oracle Dialect Compatibility Preflight (model-only)", '-');
+            field(report, "Dialect Validation", oraclePreflight.status());
+            field(report, "Validation Coverage", OracleDialectPreflight.COVERAGE);
+            field(report, "Evaluated Tables", Integer.toString(oraclePreflight.evaluatedTables()));
+            field(report, "Blocking Issues", Integer.toString(oraclePreflight.errorCount()));
+            field(report, "Blocked Tables", Long.toString(oraclePreflight.blockedTableCount()));
+            field(report, "Full Oracle Compatibility", "NOT_EVALUATED");
+            for (OracleDialectPreflight.Issue issue : oraclePreflight.issues()) {
+                line(report, "- " + issue.table() + "." + issue.constraint()
+                        + ": " + issue.code() + " [" + issue.column() + "]");
+            }
+        }
     }
 
     private static TableClassification classify(
@@ -187,6 +251,19 @@ public final class GenerationSummaryReportWriter {
         if (reason.startsWith("NO_SCHEMA_DIFF")) return TableClassification.EXISTING;
         if (reason.startsWith("LIVE_TABLE_NOT_FOUND") || reason.startsWith("LIVE_SCHEMA_NOT_FOUND")) {
             return TableClassification.NEW;
+        }
+        // DDL compatibility blocks do not imply an unknown live-table existence state.
+        // A generated comparison workbook is positive evidence that metadata was read.
+        for (ArtifactDescriptor descriptor : descriptors) {
+            if (descriptor.type() != ArtifactType.COMPARISON_WORKBOOK
+                    || descriptor.platform() != platform
+                    || !normalize(descriptor.logicalName()).equals(table.normalizedName())) continue;
+            if (descriptor.status() == ArtifactStatus.GENERATED) return TableClassification.EXISTING;
+            String comparisonReason = descriptor.outcomeReason().toUpperCase(Locale.ROOT);
+            if (comparisonReason.startsWith("LIVE_TABLE_NOT_FOUND")
+                    || comparisonReason.startsWith("LIVE_SCHEMA_NOT_FOUND")) {
+                return TableClassification.NEW;
+            }
         }
         return TableClassification.UNKNOWN;
     }

@@ -102,6 +102,45 @@ public final class SqlIssueCatalog {
                         + "; normalized=" + values.getOrDefault("normalized", "")
                         + "; reason=" + values.getOrDefault("reason", "UNKNOWN") + ".";
                 target.add(new ValidationIssue("INFO", "LEGACY_DEFAULT_NORMALIZED", path, message));
+            } else if (warning.startsWith("EA_DUPLICATE_UNIQUE_KEY_COLLAPSED|")) {
+                Map<String, String> values = parseWarning(warning);
+                String table = values.getOrDefault("table", "UNKNOWN");
+                String path = "tables." + table + ".uniqueKeys."
+                        + values.getOrDefault("kept", "UNKNOWN");
+                target.add(new ValidationIssue("WARNING", "EA_DUPLICATE_UNIQUE_KEY_COLLAPSED", path,
+                        "Equivalent Enterprise Architect UNIQUE operations on the same columns "
+                                + "were safely collapsed to a single physical constraint; kept="
+                                + values.getOrDefault("kept", "") + "; duplicate="
+                                + values.getOrDefault("duplicate", "") + "; columns="
+                                + values.getOrDefault("columns", "") + "."));
+            } else if (warning.startsWith("EA_FK_TARGET_KEY_MAPPING_RECOVERED|")) {
+                Map<String, String> values = parseWarning(warning);
+                String table = values.getOrDefault("table", "UNKNOWN");
+                String foreignKey = values.getOrDefault("foreignKey", "UNKNOWN");
+                target.add(new ValidationIssue("WARNING", "EA_FK_TARGET_KEY_MAPPING_RECOVERED",
+                        "tables." + table + ".foreignKeys." + foreignKey,
+                        "EA target operation disagreed with explicit association target columns. "
+                                + "The columns resolve to a declared target PK/UK, so the explicit "
+                                + "mapping was used; target=" + values.getOrDefault("target", "")
+                                + "; declaredTargetKey=" + values.getOrDefault("declaredTargetKey", "")
+                                + "; matchedKey=" + values.getOrDefault("matchedKey", "") + "."));
+            } else if (warning.startsWith("EA_FK_TARGET_KEY_MAPPING_CONFLICT|")) {
+                Map<String, String> values = parseWarning(warning);
+                String table = values.getOrDefault("table", "UNKNOWN");
+                String foreignKey = values.getOrDefault("foreignKey", "UNKNOWN");
+                target.add(new ValidationIssue("ERROR", "EA_FK_TARGET_KEY_MAPPING_CONFLICT",
+                        "tables." + table + ".foreignKeys." + foreignKey,
+                        "EA explicit FK target mapping conflicts with the declared target operation "
+                                + "and does not resolve to a target PK/UK. The physical FK was omitted; target="
+                                + values.getOrDefault("target", "") + "."));
+            } else if (warning.startsWith("EA_FK_OPERATION_GUID_REUSED|")) {
+                Map<String, String> values = parseWarning(warning);
+                String table = values.getOrDefault("table", "UNKNOWN");
+                target.add(new ValidationIssue("WARNING", "EA_FK_OPERATION_GUID_REUSED",
+                        "tables." + table + ".foreignKeys",
+                        "Distinct EA FK operations reuse one ea_guid; source identity must be corrected in EA, "
+                                + "not rewritten silently. eaGuid=" + values.getOrDefault("eaGuid", "")
+                                + "; foreignKeys=" + values.getOrDefault("foreignKeys", "") + "."));
             } else if (warning.startsWith("EA_FK_ASSOCIATION_CONFLICT|")) {
                 Map<String, String> values = parseWarning(warning);
                 String table = values.getOrDefault("table", "UNKNOWN");
@@ -134,6 +173,17 @@ public final class SqlIssueCatalog {
                 String path = "tables." + table + ".foreignKeys." + foreignKey;
                 target.add(new ValidationIssue("ERROR", "EA_FK_COLUMNS_UNRESOLVED", path,
                         "Enterprise Architect FK columns could not be resolved safely; physical FK was omitted."));
+            } else if (warning.startsWith("EA_FK_SOURCE_NAME_COLLISION_RECOVERED|")) {
+                Map<String, String> values = parseWarning(warning);
+                String table = values.getOrDefault("table", "UNKNOWN");
+                String foreignKey = values.getOrDefault("foreignKey", "UNKNOWN");
+                String path = "tables." + table + ".foreignKeys." + foreignKey;
+                target.add(new ValidationIssue("WARNING", "EA_FK_SOURCE_NAME_COLLISION_RECOVERED", path,
+                        "Multiple EA FK operations share a truncated source name; this FK was "
+                                + "recovered by its exact source-column mapping without guessing. "
+                                + "columns=" + values.getOrDefault("columns", "")
+                                + "; target=" + values.getOrDefault("target", "")
+                                + "; associationId=" + values.getOrDefault("associationId", "") + "."));
             } else if (warning.startsWith("EA_FK_ASSOCIATION_OPERATION_MISMATCH_RECOVERED|")) {
                 Map<String, String> values = parseWarning(warning);
                 String table = values.getOrDefault("table", "UNKNOWN");

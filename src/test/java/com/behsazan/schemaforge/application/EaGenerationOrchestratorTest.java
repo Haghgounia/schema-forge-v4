@@ -145,8 +145,14 @@ class EaGenerationOrchestratorTest {
 
         JsonNode manifest = objectMapper.readTree(entries.get("manifest.json"));
         assertEquals("PARTIAL_SUCCESS", manifest.path("requestStatus").asText());
-        assertEquals(2, manifest.path("artifactOutcomes").path("blocked").asInt(),
-                "one per-table DDL and the SQL Server run-all must be blocked");
+        assertEquals(3, manifest.path("artifactOutcomes").path("blocked").asInt(),
+                "per-table DDL, integrated run-all, and dependent migration must be blocked");
+        assertTrue(context.ledger().snapshot().stream().anyMatch(descriptor ->
+                descriptor.type() == ArtifactType.MIGRATION
+                        && descriptor.platform() == DatabasePlatform.SQLSERVER
+                        && descriptor.status() == ArtifactStatus.BLOCKED
+                        && descriptor.outcomeReason().contains("SQLSERVER_FK_TYPE_MISMATCH")));
+        assertFalse(entries.keySet().stream().anyMatch(name -> name.startsWith("migration/sqlserver/")));
     }
 
     @Test

@@ -1,0 +1,170 @@
+--- a/src/main/java/com/behsazan/schemaforge/specification/parser/ea/EnterpriseArchitectXmlParser.java
++++ b/src/main/java/com/behsazan/schemaforge/specification/parser/ea/EnterpriseArchitectXmlParser.java
+@@ -763,6 +763,17 @@
+                 .anyMatch(operation -> operation.name().equalsIgnoreCase(operationName));
+     }
+ 
++    /**
++     * Binds EA associations to an FK operation using source-column identity in
++     * addition to the EA operation name. Native EA exports may truncate two
++     * different FK operation names to the same identifier (and even repeat the
++     * EA GUID). Treating the name as an identity would lose both relationships.
++     *
++     * <p>Never recover an association if source column evidence maps to more
++     * than one operation. A single FK operation associated with multiple
++     * distinct targets remains an error: neither the name nor the columns can
++     * distinguish the intended physical reference.</p>
++     */
+     private static Map<String, EaAssociation> indexAssociations(
+             Map<String, EaTable> tablesById,
+             List<EaAssociation> associations,
+@@ -775,47 +786,59 @@
+                     tablesById, association.sourceTableId(), association.sourceTableName());
+             if (sourceTable == null) continue;
+ 
+-            EaOperation exact = sourceTable.operations().stream()
++            List<EaOperation> operations = sourceTable.operations().stream()
+                     .filter(operation -> operationKind(operation) == OperationKind.FOREIGN_KEY)
+-                    .filter(operation -> !association.sourceOperation().isBlank())
+-                    .filter(operation -> operation.name().equalsIgnoreCase(association.sourceOperation()))
+-                    .findFirst()
+-                    .orElse(null);
+-
+-            if (exact != null) {
+-                bindings.computeIfAbsent(operationKey(sourceTable.xmiId(), exact.name()), ignored -> new ArrayList<>())
+-                        .add(new AssociationBinding(sourceTable, exact, association, false));
+-                continue;
+-            }
+-
++                    .toList();
+             List<String> sourceColumns = association.columnPairs().stream()
+                     .map(ColumnPair::source)
+                     .toList();
+-            if (sourceColumns.isEmpty()) continue;
+-
+-            List<EaOperation> candidates = sourceTable.operations().stream()
+-                    .filter(operation -> operationKind(operation) == OperationKind.FOREIGN_KEY)
+-                    .filter(operation -> sameColumns(
+-                            operation.parameters().stream().map(EaParameter::name).toList(),
+-                            sourceColumns))
++            List<EaOperation> named = operations.stream()
++                    .filter(operation -> !association.sourceOperation().isBlank())
++                    .filter(operation -> operation.name().equalsIgnoreCase(association.sourceOperation()))
+                     .toList();
+ 
+-            if (candidates.size() == 1) {
+-                EaOperation operation = candidates.getFirst();
+-                bindings.computeIfAbsent(operationKey(sourceTable.xmiId(), operation.name()), ignored -> new ArrayList<>())
+-                        .add(new AssociationBinding(
+-                                sourceTable, operation, association,
+-                                !association.sourceOperation().isBlank()));
+-            } else if (candidates.size() > 1) {
++            // If the association declares its source columns, those columns
++            // MUST match the selected operation. A truncated name alone is
++            // insufficient evidence, even when there is only one name match.
++            List<EaOperation> candidates;
++            if (!sourceColumns.isEmpty()) {
++                List<EaOperation> matchingNamed = named.stream()
++                        .filter(operation -> sameColumns(operationColumns(operation), sourceColumns))
++                        .toList();
++                candidates = matchingNamed.isEmpty()
++                        ? operations.stream()
++                                .filter(operation -> sameColumns(operationColumns(operation), sourceColumns))
++                                .toList()
++                        : matchingNamed;
++            } else {
++                // No column evidence: retain legacy name-only recovery ONLY
++                // when exactly one FK operation has that name.
++                candidates = named;
++            }
++
++            if (candidates.size() > 1) {
+                 warnings.add("EA_FK_ASSOCIATION_STRUCTURAL_MATCH_AMBIGUOUS|table="
+                         + sourceTable.name()
+                         + "|associationId=" + association.associationId()
+                         + "|associationSourceOperation=" + association.sourceOperation()
+                         + "|columns=" + String.join(",", sourceColumns)
+                         + "|candidates=" + candidates.stream()
+-                                .map(EaOperation::name)
++                                .map(operation -> operation.name() + "["
++                                        + String.join(",", operationColumns(operation)) + "]")
+                                 .collect(java.util.stream.Collectors.joining(",")));
+-            }
++                continue;
++            }
++            if (candidates.isEmpty()) continue;
++
++            EaOperation operation = candidates.getFirst();
++            boolean byColumns = !association.sourceOperation().isBlank()
++                    && !operation.name().equalsIgnoreCase(association.sourceOperation());
++            // Source columns are part of the key. Two FK operations whose
++            // source columns differ cannot collide merely because EA reused
++            // their truncated operation name / GUID.
++            bindings.computeIfAbsent(operationKey(sourceTable.xmiId(), operation),
++                            ignored -> new ArrayList<>())
++                    .add(new AssociationBinding(sourceTable, operation, association, byColumns));
+         }
+ 
+         Map<String, EaAssociation> result = new HashMap<>();
+@@ -835,10 +858,8 @@
+             }
+ 
+             result.put(entry.getKey(), first.association());
++            List<String> sourceColumns = operationColumns(first.operation());
+             if (first.recoveredByColumns()) {
+-                List<String> sourceColumns = first.association().columnPairs().stream()
+-                        .map(ColumnPair::source)
+-                        .toList();
+                 warnings.add("EA_FK_ASSOCIATION_OPERATION_MISMATCH_RECOVERED|table="
+                         + first.sourceTable().name()
+                         + "|foreignKey=" + first.operation().name()
+@@ -846,9 +867,25 @@
+                         + "|associationSourceOperation=" + first.association().sourceOperation()
+                         + "|columns=" + String.join(",", sourceColumns));
+             }
++            if (first.sourceTable().operations().stream()
++                    .filter(operation -> operationKind(operation) == OperationKind.FOREIGN_KEY)
++                    .filter(operation -> operation.name().equalsIgnoreCase(first.operation().name()))
++                    .count() > 1) {
++                warnings.add("EA_FK_SOURCE_NAME_COLLISION_RECOVERED|table="
++                        + first.sourceTable().name()
++                        + "|foreignKey=" + first.operation().name()
++                        + "|columns=" + String.join(",", sourceColumns)
++                        + "|associationId=" + first.association().associationId()
++                        + "|target=" + firstNonBlank(first.association().targetTableName(),
++                                first.association().targetTableId(), "UNRESOLVED"));
++            }
+         }
+ 
+         return result;
++    }
++
++    private static List<String> operationColumns(EaOperation operation) {
++        return operation.parameters().stream().map(EaParameter::name).toList();
+     }
+ 
+     private static String associationSignature(EaAssociation association) {
+@@ -1020,7 +1057,7 @@
+             List<String> warnings) {
+ 
+         EaAssociation association = associationBySourceOperation.get(
+-                operationKey(eaTable.xmiId(), operation.name()));
++                operationKey(eaTable.xmiId(), operation));
+         if (association == null) {
+             if (!hasAssociationConflict(warnings, eaTable.name(), operation.name())) {
+                 warnings.add("EA_FK_ASSOCIATION_NOT_FOUND|table=" + eaTable.name()
+@@ -1627,9 +1664,12 @@
+         return "XMI_1_X";
+     }
+ 
+-    private static String operationKey(String tableId, String operationName) {
++    private static String operationKey(String tableId, EaOperation operation) {
+         return firstNonBlank(tableId, "").toUpperCase(Locale.ROOT) + "|"
+-                + firstNonBlank(operationName, "").toUpperCase(Locale.ROOT);
++                + operation.name().toUpperCase(Locale.ROOT) + "|"
++                + operationColumns(operation).stream()
++                        .map(column -> column.toUpperCase(Locale.ROOT))
++                        .collect(java.util.stream.Collectors.joining(","));
+     }
+ 
+     private static String logicalTableKey(EaTable table) {

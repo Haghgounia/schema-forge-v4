@@ -228,7 +228,7 @@ class OracleDdlGeneratorTest {
                 DatabaseSchema.builder("DPS").addTable(table).build());
 
         assertTrue(sql.contains(
-                "CREATE SEQUENCE DPS.SEQ_DEPOSIT_PRODUCT START WITH 1 INCREMENT BY 1 NOCACHE NOCYCLE NOORDER;"));
+                "CREATE SEQUENCE DPS.SEQ_DEPOSIT_PRODUCT START WITH 1 INCREMENT BY 1 MAXVALUE 9999999999999999999 NOCACHE NOCYCLE NOORDER;"));
         assertTrue(sql.contains(
                 "DEPOSIT_PRODUCT_ID NUMBER(19,0) DEFAULT DPS.SEQ_DEPOSIT_PRODUCT.NEXTVAL NOT NULL"));
         assertTrue(sql.contains("Sequences    : 1"));

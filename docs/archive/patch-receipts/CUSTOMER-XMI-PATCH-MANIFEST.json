@@ -1,0 +1,68 @@
+{
+  "contract": "schemaforge-customer-xmi-preflight-patch/v1",
+  "baseSource": "schema-forge-v4-2026-11-01-0919.zip",
+  "includesKnownOverlays": [
+    "iam-xmi21-20261031",
+    "collateral-r1-20261101",
+    "ui-vite-cache-recovery-20261101"
+  ],
+  "physicalDdlGenerationFromLogicalUml": false,
+  "files": {
+    "src/main/java/com/behsazan/schemaforge/specification/parser/ea/EaXmiPreflight.java": {
+      "sha256": "95ea2704014105379dafa2abe7597c3904eb41de8e751d8405f684cb41eac014",
+      "sizeBytes": 6374
+    },
+    "src/main/java/com/behsazan/schemaforge/specification/parser/ea/EnterpriseArchitectXmlParser.java": {
+      "sha256": "992c2f72140c59b50312445522b827d681d06b1cfc7c28bdd25705918d619d38",
+      "sizeBytes": 95083
+    },
+    "src/main/java/com/behsazan/schemaforge/api/SchemaForgeController.java": {
+      "sha256": "b3bcc32f4d5e8d173c853a9c9d70462daa8da88cd69f8fd98898b32eeb0fc76b",
+      "sizeBytes": 19024
+    },
+    "src/test/java/com/behsazan/schemaforge/specification/parser/ea/EaXmiPreflightRegressionTest.java": {
+      "sha256": "d71e9956d37cd254aec90237c04ec8465ccd40a3e9869a6d48ad2e932281b8a3",
+      "sizeBytes": 5509
+    },
+    "ui/src/coreApi.ts": {
+      "sha256": "d75662e919e325c907d90f26476ffcb8bd44a053a349faf1514f331d78e1209f",
+      "sizeBytes": 8921
+    },
+    "ui/src/views/GenerationView.tsx": {
+      "sha256": "c3d9c7aed06cb0ccfef5d2d4072fa417f2d8eb96ef5d4b18d5f093254dc5f986",
+      "sizeBytes": 12336
+    },
+    "ui/tests/ea-xmi-preflight.test.mjs": {
+      "sha256": "2d55e379ffbe295511f74030829808632b77aa7cd07f26355175112997dc40a8",
+      "sizeBytes": 1148
+    },
+    "ui/package.json": {
+      "sha256": "1f52a47a811cd25c78f7695de422a0b9ddab94eda448566d07ff41df8e087085",
+      "sizeBytes": 1356
+    },
+    "ui/scripts/dev-recover.mjs": {
+      "sha256": "96096863dfc7df46712cd4cac91dbd04a183816aa9bc02f27adc5629b530ee7b",
+      "sizeBytes": 3258
+    },
+    "ui/scripts/check-lazy-build.mjs": {
+      "sha256": "a53e507285844d286ea13b76400a029bef11848df9eb94c91d719a0bd84c6aed",
+      "sizeBytes": 3784
+    },
+    "ui/tests/dev-recover.test.mjs": {
+      "sha256": "f9bd3d1ea9aaab19bffdbe68ed69f773bcc135537a427f8f25ebbf2cf8f2aa60",
+      "sizeBytes": 2241
+    },
+    "scripts/accept-customer-xmi-preflight-20261114.cmd": {
+      "sha256": "6db9671dfd6aaee07409b9bf8fcf8222fec4996ee5e9c219cee75dde673ae917",
+      "sizeBytes": 984
+    },
+    "docs/ea/CUSTOMER-LOGICAL-XMI-PREFLIGHT-20261114.md": {
+      "sha256": "bf93722b64880a83375c6f804170a1ee010e1be5787c0186c7b3d0b0b2035bf8",
+      "sizeBytes": 4518
+    },
+    "README-CUSTOMER-XMI-PREFLIGHT-R1.txt": {
+      "sha256": "dccda1e2d6b68fa97766b0c5435d9da2590d401c9baa6e267697977e2d67066a",
+      "sizeBytes": 875
+    }
+  }
+}

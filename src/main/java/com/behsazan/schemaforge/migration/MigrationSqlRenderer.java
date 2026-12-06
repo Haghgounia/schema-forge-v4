@@ -75,6 +75,7 @@ public final class MigrationSqlRenderer {
             if (manualOnly(dialect, change)) {
                 sql.append("-- HINT: SchemaForge does not auto-execute this identity/generated-expression transition.")
                         .append(NL);
+                OracleSequenceMigrationReview.append(sql, plan, change, dialect, NL);
                 if (change.kind() == ColumnChangeKind.ADD_COLUMN) {
                     sql.append("-- BLOCKED: sequence-backed identity ADD COLUMN needs a coordinated CREATE SEQUENCE, column DEFAULT and ownership review; no invalid SQL emitted.")
                             .append(NL);

@@ -28,12 +28,13 @@ class GlossaryAutomaticCandidateRegistrationTest {
     @TempDir Path temp;
 
     private final ObjectMapper mapper = new ObjectMapper();
+    // JUnit creates one test instance per method: each test gets an isolated H2 database.
+    private final String h2DatabaseName = "sf_candidate_" + java.util.UUID.randomUUID().toString().replace("-", "");
 
     private DriverManagerDataSource source() {
         DriverManagerDataSource source = new DriverManagerDataSource();
         source.setDriverClassName("org.h2.Driver");
-        source.setUrl("jdbc:h2:file:" + temp.resolve("glossary-test").toAbsolutePath().toString()
-                .replace('\\', '/') + ";DB_CLOSE_ON_EXIT=FALSE");
+        source.setUrl("jdbc:h2:mem:" + h2DatabaseName + ";DB_CLOSE_DELAY=-1");
         source.setUsername("sa");
         source.setPassword("");
         return source;
@@ -57,16 +58,21 @@ class GlossaryAutomaticCandidateRegistrationTest {
                              GlossaryCandidateRegistrationMode mode, DatabaseSchema schema,
                              String source, String outputName) throws Exception {
         var registrar = new GlossaryCandidateRegistrationService(mode, reviews, SpellCheckProperties.defaults());
-        var writer = new GlossaryReportWriter(repository, mapper, registrar);
+        var writer = new GlossaryReportWriter(repository, mapper, registrar,
+                TestPhaseProfiler.observer());
         var context = ArtifactGenerationContext.create(ArtifactOrigin.ENTERPRISE_ARCHITECT, source);
         var models = List.of(new ArtifactManifestAssembler.ModelInput(
                 source, schema, new ValidationReport(true, List.of())));
         Path target = Files.createDirectories(temp.resolve(outputName));
-        writer.write(target, context, models);
+        TestPhaseProfiler.time("candidate.report.write", () -> {
+            writer.write(target, context, models);
+            return null;
+        });
         assertEquals(2, context.ledger().snapshot().stream()
                 .filter(a -> a.type() == ArtifactType.GLOSSARY_REPORT).count());
         assertTrue(Files.isRegularFile(target.resolve("reports/glossary/unknown-terms.csv")));
-        return mapper.readTree(target.resolve("reports/glossary/summary.json").toFile());
+        return TestPhaseProfiler.time("candidate.report.readSummary",
+                () -> mapper.readTree(target.resolve("reports/glossary/summary.json").toFile()));
     }
 
     @Test

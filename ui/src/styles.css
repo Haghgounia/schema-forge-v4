@@ -346,3 +346,42 @@ tbody tr:hover { background: #f8fbff; }
 .audit-family-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 9px; margin: 15px 0; }
 .audit-family-summary > div { border: 1px solid #dfe8f0; border-radius: 8px; padding: 9px; display: grid; gap: 4px; font-size: 11px; }
 .audit-family-summary strong { color: #255676; }
+
+/* UI-R3: native modal dialog (browser-managed inert background / focus containment). */
+.sf-confirm-dialog {width:min(calc(100% - 32px),520px);max-width:520px;margin:auto;border:1px solid #bdcbd8;background:white;color:#203043;border-radius:12px;box-shadow:0 14px 65px rgba(0,0,0,.23);padding:24px;max-height:min(90vh,780px);overflow:auto;}
+.sf-confirm-dialog::backdrop {background:rgba(17,33,48,.66);}
+
+.sf-confirm-dialog h3 {margin:0 0 12px;font-size:17px;}
+.sf-confirm-dialog p {line-height:1.9;white-space:pre-wrap;overflow-wrap:anywhere;}
+.sf-confirm-dialog .form-actions {display:flex;gap:12px;justify-content:flex-end;margin-top:20px;}
+
+/* UI-R2: non-mutating review and audit result filters. */
+.audit-finding-filters, .generation-review {margin: 1rem 0; padding: 1rem; border: 1px solid var(--border, #cbd5e1); border-radius: .75rem;}
+.generation-review-grid {display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: .75rem; margin: .75rem 0;}
+.generation-review-grid > div {min-width: 0;}
+.generation-review-grid dt {font-size: .85rem; opacity: .75; margin-bottom: .2rem;}
+.generation-review-grid dd {margin: 0; overflow-wrap: anywhere; font-weight: 600;}
+
+/* UI-R3: keyboard route entry, visible errors, mobile overflow and mixed-script labels. */
+.skip-link {position:fixed;z-index:1100;inset-block-start:8px;inset-inline-start:12px;
+  transform:translateY(-160%);border:2px solid #174e7e;border-radius:8px;padding:9px 15px;
+  background:#fff;color:#173f62;font-weight:700;box-shadow:0 2px 8px #0002;}
+.skip-link:focus-visible {transform:none;}
+.app-main:focus {outline:none;}
+.app-main:focus-visible {outline:3px solid #225f91;outline-offset:-3px;}
+:where(input, textarea, select)[aria-invalid="true"] {border-color:#a12c2c !important;outline-color:#a12c2c;}
+.table-scroll[role="region"]:focus-visible {outline:3px solid #225f91;outline-offset:-3px;}
+.glossary-subnav {max-width:100%;overflow-x:auto;overscroll-behavior-inline:contain;scrollbar-width:thin;}
+.table-scroll {overscroll-behavior-inline:contain;}
+.generation-review-grid dd[dir="ltr"], .audit-final-target {text-align:left;unicode-bidi:isolate;}
+.generation-review-grid dd[dir="auto"] {unicode-bidi:plaintext;}
+@media (max-width:600px) {
+  .page-heading {align-items:flex-start;flex-direction:column;}
+  .toolbar {align-items:flex-start;}
+  .form-actions .btn {max-width:100%;white-space:normal;}
+  .sf-confirm-dialog {padding:16px;}
+}
+@media (forced-colors: active) {
+  .sf-confirm-dialog {border:2px solid CanvasText;}
+  .message.error, :where(input,textarea,select)[aria-invalid="true"] {border:2px solid Mark;}
+}

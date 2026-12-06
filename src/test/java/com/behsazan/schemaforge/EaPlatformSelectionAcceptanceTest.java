@@ -57,7 +57,10 @@ class EaPlatformSelectionAcceptanceTest {
         Map<String, byte[]> entries = unzip(service.generateFromEaXml(
                 file, null, null, "AUTO", List.of("oracle")));
 
-        assertEquals(11, entries.size());
+        assertArtifactCount(13, entries);
+        assertTrue(entries.containsKey("reports/schema-parity/oracle.txt"));
+        assertTrue(entries.containsKey("reports/dialect-validation/oracle.txt"));
+        assertTrue(entries.containsKey("reports/schemaforge-generation-summary.txt"));
         assertEquals(2, entries.keySet().stream().filter(name -> name.startsWith("ddl/oracle/")).count());
         assertEquals(1, entries.keySet().stream().filter(name -> name.startsWith("scripts/oracle/")).count());
         assertFalse(entries.keySet().stream().anyMatch(EaPlatformSelectionAcceptanceTest::isNonOraclePlatformArtifact));
@@ -145,6 +148,14 @@ class EaPlatformSelectionAcceptanceTest {
     }
 
     private static boolean isNonOraclePlatformArtifact(String name) {
+        // Platform selection covers diagnostic/report artifacts as well as executable SQL.
+        for (String prefix : List.of("reports/schema-parity/", "reports/migration-controls/",
+                "reports/dialect-validation/", "reports/input-safety/")) {
+            if (name.startsWith(prefix)) {
+                String platformPath = name.substring(prefix.length());
+                return !(platformPath.equals("oracle.txt") || platformPath.startsWith("oracle/"));
+            }
+        }
         return name.startsWith("ddl/postgresql/")
                 || name.startsWith("ddl/db2zos/")
                 || name.startsWith("ddl/db2luw/")
@@ -184,4 +195,14 @@ class EaPlatformSelectionAcceptanceTest {
         }
         return entries;
     }
+    /** Keep the expected contract unchanged while reporting the entire ZIP inventory on mismatch. */
+    private static void assertArtifactCount(int expected, Map<String, byte[]> entries) {
+        List<String> paths = entries.keySet().stream().sorted().toList();
+        assertEquals(expected, entries.size(),
+                () -> "Unexpected artifact count: expected=" + expected
+                        + ", actual=" + entries.size()
+                        + "\nActual ZIP entries:\n"
+                        + String.join("\n", paths));
+    }
+
 }

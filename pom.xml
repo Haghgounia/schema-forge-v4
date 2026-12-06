@@ -146,6 +146,62 @@
     </build>
 
     <profiles>
+        <!-- Opt-in curated gate; normal mvn test retains its existing scope. -->
+        <profile>
+            <id>sf-fast</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <includes>
+                                <include>**/EnterpriseArchitectIamTaggedFkRegressionTest.java</include>
+                                <include>**/EnterpriseArchitectIamCheckProseRegressionTest.java</include>
+                                <include>**/EnterpriseArchitectFkAssociationRecoveryTest.java</include>
+                                <include>**/EnterpriseArchitectXmlParserTest.java</include>
+                                <include>**/NamingConventionValidatorTest.java</include>
+                                <include>**/SchemaPreparationNamingValidationTest.java</include>
+                                <include>**/DefaultCheckCompatibilityValidatorTest.java</include>
+                                <include>**/MariaDbDdlSanityCheckerTest.java</include>
+                                <include>**/PostgreSqlDdlSanityCheckerTest.java</include>
+                                <include>**/OracleDdlSanityCheckerTest.java</include>
+                                <include>**/ArtifactNamingPolicyTest.java</include>
+                                <include>**/ArtifactIdentityNamingAcceptanceTest.java</include>
+                                <include>**/RestArtifactIntegrityAcceptanceTest.java</include>
+                                <include>**/SqlScriptStatementParserTest.java</include>
+                                <include>**/UnresolvedCanonicalDatatypeGenerationTest.java</include>
+                            </includes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- Opt-in curated gate; normal mvn test retains its existing scope. -->
+        <profile>
+            <id>sf-corpus</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <includes>
+                                <include>**/EaConstraintConsistencyRegressionTest.java</include>
+                                <include>**/EaFkNameCollisionDeterministicRecoveryTest.java</include>
+                                <include>**/EnterpriseArchitectPartyProbeTest.java</include>
+                                <include>**/EnterpriseArchitectSourceSafetyRegressionTest.java</include>
+                                <include>**/GlossaryStandardWordZipAuditTest.java</include>
+                            </includes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <!-- Explicit full gate: deliberately preserves the default Surefire behavior. -->
+        <profile>
+            <id>sf-full</id>
+        </profile>
         <!-- Explicit SQL Server live integration-test execution; inactive during normal builds. -->
         <profile>
             <id>sqlserver-live</id>

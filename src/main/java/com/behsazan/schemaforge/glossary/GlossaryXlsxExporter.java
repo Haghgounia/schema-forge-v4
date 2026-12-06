@@ -25,9 +25,21 @@ public final class GlossaryXlsxExporter {
             "Source", "Created At", "Updated At"
     };
     private final GlossaryRepository repository;
+    private final java.util.function.BiConsumer<String, Long> phaseObserver;
 
     public GlossaryXlsxExporter(GlossaryRepository repository) {
+        this(repository, null);
+    }
+
+    /** Optional observation only; the default public path has no observer. */
+    GlossaryXlsxExporter(GlossaryRepository repository,
+                         java.util.function.BiConsumer<String, Long> phaseObserver) {
         this.repository = Objects.requireNonNull(repository, "repository");
+        this.phaseObserver = phaseObserver;
+    }
+
+    private void observe(String phase, long startedNanos) {
+        if (phaseObserver != null) phaseObserver.accept(phase, System.nanoTime() - startedNanos);
     }
 
     public byte[] export() throws IOException {
@@ -35,6 +47,7 @@ public final class GlossaryXlsxExporter {
              ByteArrayOutputStream output = new ByteArrayOutputStream()) {
             workbook.setCompressTempFiles(true);
             try {
+                long phaseStart = System.nanoTime();
                 Sheet summary = workbook.createSheet("Overview");
                 Sheet entries = workbook.createSheet("Glossary");
                 entries.createFreezePane(0, 1);
@@ -46,13 +59,17 @@ public final class GlossaryXlsxExporter {
                     cell.setCellValue(HEADERS[c]);
                     cell.setCellStyle(header);
                 }
+                observe("xlsx.stage.workbook.setup", phaseStart);
                 int rowIndex = 1;
                 int page = 0;
                 Map<GlossaryTermStatus, Integer> statuses = new EnumMap<>(GlossaryTermStatus.class);
                 Map<GlossaryTermKind, Integer> kinds = new EnumMap<>(GlossaryTermKind.class);
                 GlossaryPage batch;
                 do {
+                    phaseStart = System.nanoTime();
                     batch = repository.search(null, null, null, page++, PAGE_SIZE);
+                    observe("xlsx.stage.repository.search", phaseStart);
+                    phaseStart = System.nanoTime();
                     for (GlossaryTerm term : batch.items()) {
                         if (rowIndex > MAX_EXCEL_DATA_ROWS) {
                             throw new IllegalStateException("Glossary exceeds the Excel worksheet row limit");
@@ -71,16 +88,23 @@ public final class GlossaryXlsxExporter {
                         statuses.merge(term.status(), 1, Integer::sum);
                         kinds.merge(term.kind(), 1, Integer::sum);
                     }
+                    observe("xlsx.stage.rows.populate", phaseStart);
                 } while (!batch.items().isEmpty());
+                phaseStart = System.nanoTime();
                 entries.setAutoFilter(new CellRangeAddress(0, rowIndex - 1, 0, HEADERS.length - 1));
                 int[] widths = {13, 15, 35, 38, 38, 32, 23, 28, 35, 35};
                 for (int c = 0; c < widths.length; c++) entries.setColumnWidth(c, widths[c] * 256);
 
                 addSummary(summary, header, rowIndex - 1, statuses, kinds);
+                observe("xlsx.stage.summary", phaseStart);
+                phaseStart = System.nanoTime();
                 workbook.write(output);
+                observe("xlsx.stage.serialize", phaseStart);
                 return output.toByteArray();
             } finally {
+                long disposeStart = System.nanoTime();
                 workbook.dispose();
+                observe("xlsx.stage.dispose", disposeStart);
             }
         }
     }

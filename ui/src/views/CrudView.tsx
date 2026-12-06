@@ -1,3 +1,5 @@
+import FormActions from '../components/FormActions';
+import FormStatus from '../components/FormStatus';
 import {useEffect, useState, type FormEvent} from 'react';
 import {coreApi} from '../coreApi';
 import type {ActiveMetadataConnection} from '../connectionApi';
@@ -55,9 +57,8 @@ export default function CrudView({activeConnection,connectionSessions,onSelectCo
           <input dir="ltr" value={table} required onChange={e => setTable(e.target.value)} placeholder="TABLE"/>
         </label>
       </div>
-      <div className="form-actions"><button type="submit" className="btn primary" disabled={busy || !supported}>
-        {busy ? 'در حال تولید…' : 'تولید و دریافت SQL از اتصال انتخاب‌شده'}</button></div>
-      {error && <p role="alert" className="message error">{error}</p>}
+      <FormActions busy={busy} disabled={!supported} label="تولید و دریافت SQL از اتصال انتخاب‌شده" busyLabel="در حال تولید…" />
+      <FormStatus kind="error" message={error} />
     </form>
     {outputName && <div className="panel content-panel result-block"><p className="message success">فایل {outputName} دریافت شد.</p>
       <details><summary>پیش‌نمایش SQL (حداکثر ۲۵٬۰۰۰ نویسه)</summary>

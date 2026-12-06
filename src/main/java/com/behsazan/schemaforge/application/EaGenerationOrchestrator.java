@@ -316,12 +316,26 @@ public final class EaGenerationOrchestrator {
         long outputStarted = System.nanoTime();
         DependencyOrder dependencyOrder = dependencyOrder(schema.tables());
         Map<DatabasePlatform, MetadataRepository> requestRepositories = new EnumMap<>(DatabasePlatform.class);
+        Set<DatabasePlatform> ddlSafeCrudPlatforms = java.util.EnumSet.copyOf(platforms);
+        Map<DatabasePlatform, SchemaParityAssessment> parityAssessments = new EnumMap<>(DatabasePlatform.class);
+        Map<DatabasePlatform, MigrationControlAssessment> migrationControlAssessments =
+                new EnumMap<>(DatabasePlatform.class);
+        Map<DatabasePlatform, OracleDialectPreflight.Result> oraclePreflights = new EnumMap<>(DatabasePlatform.class);
+        SchemaParityReportWriter parityReportWriter = new SchemaParityReportWriter();
 
         for (DatabasePlatform platform : DatabasePlatform.values()) {
             if (!platforms.contains(platform)) {
                 continue;
             }
             long platformStarted = System.nanoTime();
+            // This independent, model-only Oracle validation runs before DDL rendering and
+            // metadata diff. Its evidence is retained even if SQL generation is later blocked.
+            OracleDialectPreflight.Result oraclePreflight = null;
+            if (platform == DatabasePlatform.ORACLE) {
+                oraclePreflight = OracleDialectPreflight.validate(schema);
+                oraclePreflights.put(platform, oraclePreflight);
+                new OracleDialectPreflightReportWriter().write(output, context, oraclePreflight);
+            }
             Dialect dialect = DialectFactory.create(platform, numericMappingStrategy);
             MetadataRepository repository = FailureIsolatingMetadataRepository.wrap(
                     platform, metadataRepositoryResolver.resolve(platform));
@@ -338,12 +352,25 @@ public final class EaGenerationOrchestrator {
                             "[" + platform.name() + "] " + issue.message()))
                     .forEach(jsonIssues::add);
 
+            List<ValidationIssue> platformSafetyIssues = new InputSqlSafetyValidator()
+                    .validate(platform, dialect, schema);
+            jsonIssues.addAll(platformSafetyIssues);
+            ValidationReport platformReport = InputSqlSafetyValidator.merge(report, platformSafetyIssues);
+            List<ValidationIssue> blockedTableDdlFindings = new ArrayList<>();
+
             long ddlNanos = 0;
             long comparisonNanos = 0;
             for (Table table : schema.tables()) {
                 long ddlStarted = System.nanoTime();
-                ValidationReport tableReport = validationForTable(report, table);
+                ValidationReport tableReport = validationForTable(platformReport, table);
                 String tableBlockReason = canonicalTableValidationBlockReason(tableReport);
+                if (tableBlockReason == null && oraclePreflight != null) {
+                    String reason = oraclePreflight.firstBlockReason(table);
+                    if (reason != null) tableBlockReason = "PER_TABLE_DDL_BLOCKED: " + reason;
+                }
+                if (tableBlockReason == null) {
+                    tableBlockReason = EaDialectExpressionGuard.tableBlockReason(platform, table);
+                }
                 if (tableBlockReason == null) {
                     List<DialectForeignKeyCompatibilityIssue> perTableCompatibilityIssues =
                             foreignKeyCompatibilityValidator.validateTable(schema, table, dialect);
@@ -368,16 +395,18 @@ public final class EaGenerationOrchestrator {
                         context.ledger().generated(context, ArtifactType.DDL, platform,
                                 tableSchema(schema, table) + "." + table.qualifiedName().name().value(),
                                 ArtifactPaths.relative(output, ddlPath), "application/sql", "DdlGenerator");
-                    } catch (IllegalArgumentException exception) {
+                    } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException exception) {
+                        // An unsupported renderer is a scoped artifact blocker, not an
+                        // invalid upload. Keep other DBMS/table artifacts and diagnostics.
                         String renderBlockReason = ddlRenderBlockReason(platform, exception);
-                        if (renderBlockReason == null) {
-                            throw exception;
-                        }
                         context.ledger().blocked(
                                 context, ArtifactType.DDL, platform,
                                 tableSchema(schema, table) + "." + table.qualifiedName().name().value(),
                                 "DdlGenerator",
                                 renderBlockReason);
+                        blockedTableDdlFindings.add(new ValidationIssue(
+                                "ERROR", "DDL_RENDER_REJECTED", "tables." + table.qualifiedName().name().value(),
+                                renderBlockReason));
                     }
                 } else {
                     context.ledger().blocked(
@@ -385,6 +414,9 @@ public final class EaGenerationOrchestrator {
                             tableSchema(schema, table) + "." + table.qualifiedName().name().value(),
                             "DdlGenerator",
                             tableBlockReason);
+                    blockedTableDdlFindings.add(new ValidationIssue(
+                            "ERROR", "DDL_PREFLIGHT_BLOCKED", "tables." + table.qualifiedName().name().value(),
+                            tableBlockReason));
                 }
 
                 long ddlFinished = System.nanoTime();
@@ -395,13 +427,29 @@ public final class EaGenerationOrchestrator {
                 comparisonNanos += System.nanoTime() - ddlFinished;
             }
 
+            platformReport = InputSqlSafetyValidator.merge(platformReport, blockedTableDdlFindings);
+            jsonIssues.addAll(blockedTableDdlFindings);
+            List<ValidationIssue> platformBlockers = platformReport.issues().stream()
+                    .filter(issue -> "ERROR".equalsIgnoreCase(issue.severity())).toList();
+            if (!platformBlockers.isEmpty()) {
+                ddlSafeCrudPlatforms.remove(platform);
+                new DbaReviewSqlWriter().write(output, context, platform, baseName, platformBlockers);
+            }
+
             long migrationStarted = System.nanoTime();
             // Per-table CREATE and live-table migration SQL both honor canonical fail-closed
             // validation. Dialect-specific compatibility remains an additional CREATE-DDL gate.
+            SchemaParityAssessment parity = new SchemaParityAssessment(platform, schema.tables().size());
+            MigrationControlAssessment migrationControls = new MigrationControlAssessment(platform);
             migrationArtifactProducer.writeMigrationArtifacts(
-                    schema, repository, output, platform, context, report);
+                    schema, repository, output, platform, context, platformReport, parity, migrationControls);
+            migrationControlAssessments.put(platform, migrationControls);
+            parityAssessments.put(platform, parity);
+            // Never suppress known drift because a dialect blocked executable migration SQL.
+            // Review SQL is comment-only and lives outside the Flyway migration directory.
+            parityReportWriter.write(output, context, parity);
             long migrationFinished = System.nanoTime();
-            writeEaRunAll(schema, report, platform, dependencyOrder, baseName, timestamp, output, context, ddlHints);
+            writeEaRunAll(schema, platformReport, platform, dependencyOrder, baseName, timestamp, output, context, ddlHints);
             long platformFinished = System.nanoTime();
             if (EaPerformanceDiagnostics.enabled()) {
                 EaPerformanceDiagnostics.log("platform", "generationId=" + context.generationId()
@@ -419,7 +467,7 @@ public final class EaGenerationOrchestrator {
 
         long platformLoopsFinished = System.nanoTime();
         crudArtifactProducer.writeMetadataCrudArtifacts(
-                schema, output, baseName, timestamp, context, platforms, requestRepositories);
+                schema, output, baseName, timestamp, context, ddlSafeCrudPlatforms, requestRepositories);
         long crudFinished = System.nanoTime();
         diagramArtifactProducer.writeMermaidArtifact(schema, output, baseName, timestamp, context);
         diagramArtifactProducer.writeGraphvizArtifact(schema, output, baseName, timestamp, context);
@@ -463,7 +511,28 @@ public final class EaGenerationOrchestrator {
         // A successfully generated Db2 DDL artifact may still contain explicit unsupported
         // CHECK-JSON-001 entries, so do not present artifact success as SQL parity.
         manifestExtensions.put("ddlConstraintCoverage", ddlConstraintCoverage(schema, platforms));
-        generationSummaryReportWriter.write(output, context, schema, platforms);
+        Map<String, Object> parityByPlatform = new LinkedHashMap<>();
+        for (DatabasePlatform platform : DatabasePlatform.values()) {
+            SchemaParityAssessment parity = parityAssessments.get(platform);
+            if (parity != null) parityByPlatform.put(platform.commandLineName(), parity.manifestValue());
+        }
+        manifestExtensions.put("schemaParity", parityByPlatform);
+        Map<String, Object> migrationControlsByPlatform = new LinkedHashMap<>();
+        for (DatabasePlatform platform : DatabasePlatform.values()) {
+            MigrationControlAssessment controls = migrationControlAssessments.get(platform);
+            if (controls != null) migrationControlsByPlatform.put(
+                    platform.commandLineName(), controls.manifestValue());
+        }
+        manifestExtensions.put("migrationControls", migrationControlsByPlatform);
+        manifestExtensions.put("dialectCompatibility", ddlCompatibilityEvidence(context, platforms));
+        Map<String, Object> dialectValidationByPlatform = new LinkedHashMap<>();
+        for (DatabasePlatform platform : DatabasePlatform.values()) {
+            OracleDialectPreflight.Result gate = oraclePreflights.get(platform);
+            if (gate != null) dialectValidationByPlatform.put(platform.commandLineName(), gate.manifestValue());
+        }
+        manifestExtensions.put("dialectValidation", dialectValidationByPlatform);
+        generationSummaryReportWriter.write(output, context, List.of(schema), platforms,
+                Map.of(), null, parityAssessments, oraclePreflights);
         long summaryFinished = System.nanoTime();
 
         List<ArtifactManifestAssembler.ModelInput> models = List.of(
@@ -485,6 +554,26 @@ public final class EaGenerationOrchestrator {
         }
     }
 
+    /** Reports the dialect gate separately from canonical model validation errors. */
+    private static Map<String, Object> ddlCompatibilityEvidence(
+            ArtifactGenerationContext context, Set<DatabasePlatform> platforms) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (DatabasePlatform platform : DatabasePlatform.values()) {
+            if (!platforms.contains(platform)) continue;
+            List<Map<String, String>> blocked = context.ledger().snapshot().stream()
+                    .filter(item -> item.platform() == platform)
+                    .filter(item -> item.type() == ArtifactType.DDL)
+                    .filter(item -> item.status() == com.behsazan.schemaforge.artifact.ArtifactStatus.BLOCKED)
+                    .map(item -> Map.of("table", item.logicalName(), "reason", item.outcomeReason()))
+                    .toList();
+            result.put(platform.commandLineName(), Map.of(
+                    "status", blocked.isEmpty() ? "NO_DETECTED_BLOCKER" : "BLOCKED",
+                    "blockedTableCount", blocked.size(),
+                    "blockedTables", blocked));
+        }
+        return result;
+    }
+
     private Map<String, Object> ddlConstraintCoverage(
             DatabaseSchema schema, Set<DatabasePlatform> platforms) {
         Map<String, Object> result = new LinkedHashMap<>();
@@ -494,6 +583,7 @@ public final class EaGenerationOrchestrator {
             int declared = 0;
             int renderable = 0;
             int unsupportedJson = 0;
+            int unsupportedDialectExpression = 0;
             int unknownColumns = 0;
             for (Table table : schema.tables()) {
                 for (var check : table.checkConstraints()) {
@@ -503,6 +593,8 @@ public final class EaGenerationOrchestrator {
                     } else if (JsonCheckPredicate.containsJsonPredicate(check.expression())
                             && JsonCheckPredicate.render(dialect, check.expression()).isEmpty()) {
                         unsupportedJson++;
+                    } else if (EaDialectExpressionGuard.checkBlockReason(platform, check) != null) {
+                        unsupportedDialectExpression++;
                     } else {
                         renderable++;
                     }
@@ -512,6 +604,7 @@ public final class EaGenerationOrchestrator {
                     "declared", declared,
                     "renderable", renderable,
                     "unsupportedJson", unsupportedJson,
+                    "unsupportedDialectExpression", unsupportedDialectExpression,
                     "unknownColumnReferences", unknownColumns));
         }
         return result;
@@ -571,7 +664,7 @@ public final class EaGenerationOrchestrator {
         try {
             dialect.validateTable(table);
             return null;
-        } catch (IllegalArgumentException exception) {
+        } catch (IllegalArgumentException | UnsupportedOperationException exception) {
             return "PER_TABLE_DDL_BLOCKED: "
                     + dialectTableValidationCode(platform, exception)
                     + ": " + safeMessage(exception);
@@ -579,7 +672,7 @@ public final class EaGenerationOrchestrator {
     }
 
     private static String dialectTableValidationCode(
-            DatabasePlatform platform, IllegalArgumentException exception) {
+            DatabasePlatform platform, RuntimeException exception) {
         String message = safeMessage(exception).toUpperCase(Locale.ROOT);
         if (platform == DatabasePlatform.MYSQL
                 && message.contains("PERMITS ONLY ONE AUTO_INCREMENT COLUMN PER TABLE")) {
@@ -593,14 +686,17 @@ public final class EaGenerationOrchestrator {
     }
 
     private static String ddlRenderBlockReason(
-            DatabasePlatform platform, IllegalArgumentException exception) {
+            DatabasePlatform platform, RuntimeException exception) {
         String message = safeMessage(exception);
         String normalized = message.toUpperCase(Locale.ROOT);
         if (platform == DatabasePlatform.DB2_LUW
                 && normalized.contains("DOES NOT SUPPORT A LOSSLESS TIMESTAMP WITH TIME ZONE COLUMN MAPPING")) {
             return "PER_TABLE_DDL_BLOCKED: DB2_LUW_TIMESTAMP_WITH_TIME_ZONE_UNSUPPORTED: " + message;
         }
-        return null;
+        if (normalized.contains("REGEXP_LIKE") || normalized.contains("REGULAR-EXPRESSION PORTABILITY")) {
+            return "PER_TABLE_DDL_BLOCKED: EA_CHECK_DIALECT_UNSUPPORTED: " + message;
+        }
+        return "PER_TABLE_DDL_BLOCKED: DIALECT_RENDER_REJECTED: " + message;
     }
 
     private static String safeMessage(Exception exception) {
@@ -632,6 +728,18 @@ public final class EaGenerationOrchestrator {
             return;
         }
 
+        // Do not produce executable integrated SQL when any source-specific
+        // CHECK cannot be proven portable for the selected target dialect.
+        for (Table table : schema.tables()) {
+            String unsupported = EaDialectExpressionGuard.tableBlockReason(platform, table);
+            if (unsupported != null) {
+                context.ledger().blocked(
+                        context, ArtifactType.RUN_SCRIPT, platform, sourceBaseName,
+                        LEGACY_RUN_SCRIPT_PRODUCER, "RUN_ALL_BLOCKED: " + unsupported);
+                return;
+            }
+        }
+
         IntegratedSqlScript integrated;
         String deploymentGuard;
         try {
@@ -639,7 +747,7 @@ public final class EaGenerationOrchestrator {
             Dialect dialect = DialectFactory.create(platform, numericMappingStrategy);
             integrated = new IntegratedSqlRenderer(dialect, ddlHints).render(schema, plan);
             deploymentGuard = dialect.integratedDeploymentGuard();
-        } catch (IllegalStateException | IllegalArgumentException exception) {
+        } catch (IllegalStateException | IllegalArgumentException | UnsupportedOperationException exception) {
             context.ledger().blocked(
                     context, ArtifactType.RUN_SCRIPT, platform, sourceBaseName,
                     LEGACY_RUN_SCRIPT_PRODUCER, exception.getMessage());
@@ -660,6 +768,26 @@ public final class EaGenerationOrchestrator {
                 .append(comment).append(" Generated: ").append(timestamp).append(System.lineSeparator())
                 .append(comment).append(" Execution policy: all tables/local objects first; all physical foreign keys second.")
                 .append(System.lineSeparator());
+        // The integrated renderer intentionally omits the per-table warning header.
+        // Preserve the full EA import findings here as non-executable SQL comments;
+        // canonical JSON remains the authoritative machine-readable issue inventory.
+        List<ValidationIssue> eaImportIssues = SqlIssueCatalog.from(schema, report).all().stream()
+                .filter(issue -> issue.code() != null && issue.code().startsWith("EA_"))
+                .toList();
+        if (!eaImportIssues.isEmpty()) {
+            script.append(comment).append(" SchemaForge EA import findings (model-wide): ")
+                    .append(eaImportIssues.size()).append(System.lineSeparator());
+            script.append(comment).append(" These comments report unresolved source issues; they do not certify DDL completeness.")
+                    .append(System.lineSeparator());
+            for (ValidationIssue issue : eaImportIssues) {
+                script.append(comment).append(" [")
+                        .append(safeSqlComment(issue.severity())).append("] ")
+                        .append(safeSqlComment(issue.code())).append(" [")
+                        .append(safeSqlComment(issue.path())).append("]: ")
+                        .append(safeSqlComment(issue.message()))
+                        .append(System.lineSeparator());
+            }
+        }
         if (!order.cyclicTables().isEmpty()) {
             script.append(comment)
                     .append(" INFO: true cyclic internal foreign-key members: ")
@@ -683,20 +811,63 @@ public final class EaGenerationOrchestrator {
         script.append(integrated.combinedSql()).append(System.lineSeparator());
 
         String sql = script.toString();
-        requireValidDdl(platform, sql, runAllRelativePath.getFileName().toString());
+        try {
+            requireValidDdl(platform, sql, runAllRelativePath.getFileName().toString());
+        } catch (IllegalStateException | IllegalArgumentException | UnsupportedOperationException exception) {
+            context.ledger().blocked(context, ArtifactType.RUN_SCRIPT, platform,
+                    sourceBaseName, LEGACY_RUN_SCRIPT_PRODUCER,
+                    "RUN_ALL_BLOCKED: DIALECT_RENDER_REJECTED: " + safeMessage(exception));
+            return;
+        }
         Files.writeString(runAllPath, sql, StandardCharsets.UTF_8);
         context.ledger().generated(context, ArtifactType.RUN_SCRIPT, platform,
                 sourceBaseName, ArtifactPaths.relative(artifactRoot, runAllPath),
                 "application/sql", LEGACY_RUN_SCRIPT_PRODUCER);
     }
 
+    private static String safeSqlComment(String value) {
+        return value == null ? ""
+                : value.replace('\r', ' ').replace('\n', ' ')
+                        .replace((char) 0x2028, ' ').replace((char) 0x2029, ' ');
+    }
+
     private DatabaseSchema singleTableSchema(DatabaseSchema source, Table table) {
         DatabaseSchema.Builder builder = DatabaseSchema.builder(source.name().value())
                 .description(source.description().value());
-        source.metadata().forEach(builder::metadata);
+        // Parser recovery findings belong to the complete EA model. When producing a
+        // single-table DDL, preserve only warnings explicitly scoped to that table.
+        // The source schema is unchanged, so canonical JSON and run-all retain the full set.
+        source.metadata().forEach((key, value) -> builder.metadata(key,
+                "recovery.warnings".equalsIgnoreCase(key)
+                        ? recoveryWarningsForTable(value, table) : value));
         relevantSequences(source, table).forEach(builder::addSequence);
         builder.addTable(table);
         return builder.build();
+    }
+
+    /**
+     * Keeps global/unscoped recovery evidence while excluding warnings tagged for another
+     * table. Unscoped findings remain global; an explicitly tagged nonmatching table is excluded.
+     * Such warnings are still retained in the full-model canonical JSON and run-all.
+     */
+    static String recoveryWarningsForTable(String warnings, Table table) {
+        if (warnings == null || warnings.isBlank()) return warnings == null ? "" : warnings;
+        String tableName = table.qualifiedName().name().value();
+        String qualifiedName = table.qualifiedName().toString();
+        return warnings.lines()
+                .filter(line -> {
+                    String scopedTable = null;
+                    for (String field : line.split("\\|")) {
+                        if (field.regionMatches(true, 0, "table=", 0, "table=".length())) {
+                            scopedTable = field.substring("table=".length()).trim();
+                            break;
+                        }
+                    }
+                    return scopedTable == null
+                            || scopedTable.equalsIgnoreCase(tableName)
+                            || scopedTable.equalsIgnoreCase(qualifiedName);
+                })
+                .collect(java.util.stream.Collectors.joining(System.lineSeparator()));
     }
 
     private List<Sequence> relevantSequences(DatabaseSchema schema, Table table) {

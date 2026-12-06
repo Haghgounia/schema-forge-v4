@@ -1,0 +1,20 @@
+--- a/src/main/java/com/behsazan/schemaforge/generation/issue/SqlIssueCatalog.java
++++ b/src/main/java/com/behsazan/schemaforge/generation/issue/SqlIssueCatalog.java
+@@ -134,6 +134,17 @@
+                 String path = "tables." + table + ".foreignKeys." + foreignKey;
+                 target.add(new ValidationIssue("ERROR", "EA_FK_COLUMNS_UNRESOLVED", path,
+                         "Enterprise Architect FK columns could not be resolved safely; physical FK was omitted."));
++            } else if (warning.startsWith("EA_FK_SOURCE_NAME_COLLISION_RECOVERED|")) {
++                Map<String, String> values = parseWarning(warning);
++                String table = values.getOrDefault("table", "UNKNOWN");
++                String foreignKey = values.getOrDefault("foreignKey", "UNKNOWN");
++                String path = "tables." + table + ".foreignKeys." + foreignKey;
++                target.add(new ValidationIssue("WARNING", "EA_FK_SOURCE_NAME_COLLISION_RECOVERED", path,
++                        "Multiple EA FK operations share a truncated source name; this FK was "
++                                + "recovered by its exact source-column mapping without guessing. "
++                                + "columns=" + values.getOrDefault("columns", "")
++                                + "; target=" + values.getOrDefault("target", "")
++                                + "; associationId=" + values.getOrDefault("associationId", "") + "."));
+             } else if (warning.startsWith("EA_FK_ASSOCIATION_OPERATION_MISMATCH_RECOVERED|")) {
+                 Map<String, String> values = parseWarning(warning);
+                 String table = values.getOrDefault("table", "UNKNOWN");

@@ -3,6 +3,7 @@ package com.behsazan.schemaforge.generation;
 import com.behsazan.schemaforge.dialect.Dialect;
 import com.behsazan.schemaforge.dialect.DialectFeature;
 import com.behsazan.schemaforge.dialect.PhysicalObjectNamePolicy;
+import com.behsazan.schemaforge.dialect.oracle.OracleSequenceBoundPolicy;
 import com.behsazan.schemaforge.domain.enums.IndexType;
 import com.behsazan.schemaforge.domain.enums.ReferentialAction;
 import com.behsazan.schemaforge.domain.enums.SortDirection;
@@ -20,6 +21,7 @@ import com.behsazan.schemaforge.domain.model.UniqueKey;
 import com.behsazan.schemaforge.domain.valueobject.Description;
 import com.behsazan.schemaforge.domain.valueobject.Identifier;
 import com.behsazan.schemaforge.domain.valueobject.QualifiedName;
+import com.behsazan.schemaforge.generation.security.GrantSqlPolicy;
 import com.behsazan.schemaforge.generation.issue.InlineIssueRenderer;
 import com.behsazan.schemaforge.generation.issue.SqlIssueCatalog;
 import com.behsazan.schemaforge.glossary.GlossaryDdlHints;
@@ -37,6 +39,7 @@ import com.behsazan.schemaforge.validation.constraint.CheckConstraintReferenceAn
 import com.behsazan.schemaforge.validation.constraint.JsonCheckPredicate;
 import com.behsazan.schemaforge.validation.naming.PhysicalObjectNamingAnalyzer;
 
+import java.math.BigInteger;
 import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
@@ -119,11 +122,12 @@ public final class DdlGenerator {
                 .filter(statement -> statement != null && !statement.isBlank())
                 .forEach(statements::add);
         List<Sequence> sequences = emittedSequences(schema);
+        DatabaseSchema normalizedSequenceSchema = schema;
         if (!sequences.isEmpty()) {
             dialect.require(DialectFeature.SEQUENCE);
             sequences.stream()
                     .sorted(Comparator.comparing(sequence -> sequence.qualifiedName().toString()))
-                    .map(this::createSequence)
+                    .map(sequence -> createSequence(sequence, normalizedSequenceSchema))
                     .forEach(statements::add);
         }
         return List.copyOf(statements);
@@ -151,6 +155,7 @@ public final class DdlGenerator {
     public List<String> renderIntegratedTableLocalStatements(Table table) {
         Objects.requireNonNull(table, "table must not be null");
         Table normalizedTable = new SpecificationNormalizer().normalize(table);
+        dialect.validateTable(normalizedTable);
         List<String> statements = new ArrayList<>();
         if (dialect.requiresExplicitConstraintIndexes()) {
             normalizedTable.primaryKey().map(primaryKey -> createPrimaryKeyIndex(normalizedTable, primaryKey))
@@ -172,6 +177,7 @@ public final class DdlGenerator {
     /** Renders ALTER statements that add the desired primary key to an existing table. */
     public List<String> renderMigrationAddPrimaryKey(Table table) {
         Objects.requireNonNull(table, "table must not be null");
+        dialect.validateTable(table);
         PrimaryKey primaryKey = table.primaryKey().orElseThrow(
                 () -> new IllegalArgumentException("table has no primary key: " + table.qualifiedName()));
         String tableName = qualifiedName(table.qualifiedName());
@@ -188,6 +194,7 @@ public final class DdlGenerator {
     public List<String> renderMigrationAddUniqueKey(Table table, UniqueKey uniqueKey) {
         Objects.requireNonNull(table, "table must not be null");
         Objects.requireNonNull(uniqueKey, "uniqueKey must not be null");
+        dialect.validateTable(table);
         List<String> statements = new ArrayList<>();
         statements.add(createUnique(table, uniqueKey));
         if (dialect.requiresExplicitConstraintIndexes()) {
@@ -286,7 +293,7 @@ public final class DdlGenerator {
             dialect.require(DialectFeature.SEQUENCE);
             emittedSequences.stream()
                     .sorted(Comparator.comparing(sequence -> sequence.qualifiedName().toString()))
-                    .map(this::createSequence)
+                    .map(sequence -> createSequence(sequence, generatedSchema))
                     .forEach(statements::add);
         }
 
@@ -360,16 +367,44 @@ public final class DdlGenerator {
         return SqlIssueCatalog.from(schema, combinedReport);
     }
 
-    private String createSequence(Sequence sequence) {
+    private String createSequence(Sequence sequence, DatabaseSchema schema) {
         StringBuilder sql = new StringBuilder("CREATE SEQUENCE ")
                 .append(qualifiedObjectName(sequence.qualifiedName()))
                 .append(" START WITH ").append(sequence.startWith())
                 .append(" INCREMENT BY ").append(sequence.incrementBy());
-        if (sequence.maxValue() != null) sql.append(" MAXVALUE ").append(sequence.maxValue());
+        String max = sequence.maxValue() == null
+                ? inferredOracleIdentitySequenceMaxValue(sequence, schema)
+                : sequence.maxValue().toString();
+        if (max != null) sql.append(" MAXVALUE ").append(max);
         if (sequence.minValue() != null) sql.append(" MINVALUE ").append(sequence.minValue());
         sql.append(dialect.sequenceOptions(sequence.cacheSize(), sequence.cycle()));
         sql.append(dialect.sequenceTail());
         return sql.append(dialect.statementTerminator()).toString();
+    }
+
+    /** Render-time bound keeps the canonical Sequence(long/Long) contract unchanged. */
+    private String inferredOracleIdentitySequenceMaxValue(Sequence sequence, DatabaseSchema schema) {
+        if (sequence.incrementBy() <= 0 || sequence.startWith() < 1) return null;
+        for (Table table : schema.tables()) {
+            for (Column column : identityColumnsWithoutDefault(table)) {
+                if (!dialect.identityUsesNamedSequence(column)
+                        || !identitySequenceName(table, column).equals(sequence.qualifiedName())) continue;
+                java.util.Optional<BigInteger> bound =
+                        OracleSequenceBoundPolicy.positiveMaxValue(dialect, table, column);
+                if (bound.isPresent()) {
+                    BigInteger max = bound.get();
+                    if (max.compareTo(BigInteger.valueOf(sequence.startWith())) < 0
+                            || (sequence.minValue() != null
+                            && max.compareTo(BigInteger.valueOf(sequence.minValue())) <= 0)) {
+                        throw new IllegalArgumentException(
+                                "Oracle identity sequence exceeds the PK numeric ceiling: "
+                                        + sequence.qualifiedName());
+                    }
+                    return max.toString();
+                }
+            }
+        }
+        return null;
     }
 
     private String createTable(
@@ -900,29 +935,17 @@ public final class DdlGenerator {
     }
 
     private void addGrants(List<String> statements, Table table) {
+        String grants = option(table, "GRANTS").orElse(null);
+        if (grants == null || grants.isBlank()) return;
         if (!dialect.supports(DialectFeature.GRANT)) {
-            return;
+            throw new IllegalArgumentException(
+                    "GRANTS_DIALECT_UNSUPPORTED: Source grants cannot be silently removed on " + dialect.name());
         }
-        option(table, "GRANTS").ifPresent(value -> {
-            for (String grant : value.split("[;\\r\\n]+")) {
-                String trimmed = grant.trim();
-                if (trimmed.isEmpty()) {
-                    continue;
-                }
-                // Canonical option format: SELECT, INSERT, UPDATE, DELETE TO APP_ROLE
-                // The grantee is a database role/principal; it is not an application user id.
-                int toIndex = trimmed.toUpperCase(Locale.ROOT).lastIndexOf(" TO ");
-                if (toIndex <= 0 || toIndex + 4 >= trimmed.length()) {
-                    throw new IllegalArgumentException("Invalid GRANTS option: " + trimmed);
-                }
-                String privileges = trimmed.substring(0, toIndex).trim();
-                String grantee = trimmed.substring(toIndex + 4).trim();
-                statements.add("GRANT " + privileges
-                        + " ON " + qualifiedName(table.qualifiedName())
-                        + " TO " + grantee
-                        + dialect.statementTerminator());
-            }
-        });
+        for (GrantSqlPolicy.Grant grant : GrantSqlPolicy.parse(grants)) {
+            statements.add("GRANT " + grant.privileges()
+                    + " ON " + qualifiedName(table.qualifiedName())
+                    + " TO " + grant.principal() + dialect.statementTerminator());
+        }
     }
 
     private String scriptHeader(DatabaseSchema schema) {

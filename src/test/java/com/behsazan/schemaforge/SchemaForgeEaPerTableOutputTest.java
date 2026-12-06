@@ -68,7 +68,12 @@ class SchemaForgeEaPerTableOutputTest {
 
         Map<String, byte[]> entries = unzip(service.generateFromEaXml(file));
 
-        assertEquals(29, entries.size());
+        assertArtifactCount(37, entries);
+        for (DatabasePlatform platform : DatabasePlatform.values()) {
+            assertTrue(entries.containsKey("reports/schema-parity/" + platform.commandLineName() + ".txt"),
+                    "Missing DBMS-scoped parity report for " + platform);
+        }
+        assertTrue(entries.containsKey("reports/schemaforge-generation-summary.txt"));
         assertTrue(entries.keySet().stream().anyMatch(name -> name.endsWith(".metadata-crud-summary.csv")));
         String modelName = entryName(entries, "model/ea-sample_\\d{8}_\\d{6}_\\d{3}\\.schema\\.json");
         assertTrue(entries.containsKey("manifest.json"));
@@ -220,7 +225,17 @@ class SchemaForgeEaPerTableOutputTest {
                 Files.readAllBytes(source));
 
         Map<String, byte[]> entries = unzip(service.generateFromEaXml(file));
-        assertEquals(53, entries.size());
+        assertArtifactCount(67, entries);
+        for (DatabasePlatform platform : DatabasePlatform.values()) {
+            assertTrue(entries.containsKey("reports/schema-parity/" + platform.commandLineName() + ".txt"),
+                    "Missing DBMS-scoped parity report for " + platform);
+        }
+        for (String table : List.of("FEE.FEE_VERSION", "FEE.REGULATORY_RULE")) {
+            assertTrue(entries.containsKey("reports/schema-parity/oracle/" + table + ".review.sql"));
+            assertTrue(entries.containsKey("reports/migration-controls/oracle/" + table + ".precheck.sql"));
+            assertTrue(entries.containsKey("reports/migration-controls/oracle/" + table + ".postcheck.sql"));
+            assertTrue(entries.containsKey("reports/migration-controls/oracle/" + table + ".review.sql"));
+        }
         String timestamp = timestampFrom(entryName(entries, "ddl/oracle/FEE\\.REGULATORY_RULE_\\d{8}_\\d{6}_\\d{3}\\.oracle\\.sql"));
         assertTrue(entries.containsKey("comparison/oracle/FEE.REGULATORY_RULE_" + timestamp + ".oracle.compare.xlsx"));
         assertTrue(entries.containsKey("comparison/oracle/FEE.FEE_VERSION_" + timestamp + ".oracle.compare.xlsx"));
@@ -238,15 +253,23 @@ class SchemaForgeEaPerTableOutputTest {
         assertTrue(entries.containsKey("ddl/mariadb/FEE.FEE_VERSION_" + timestamp + ".mariadb.sql"));
         assertFalse(entries.keySet().stream().anyMatch(name -> name.startsWith("comparison/mariadb/")));
         assertFalse(entries.keySet().stream().anyMatch(name -> name.startsWith("migration/mariadb/")));
+        // Oracle is intentionally review-only in this metadata fixture. A blocked
+        // migration must not be packaged as an executable Flyway artifact.
+        assertFalse(entries.keySet().stream().anyMatch(name -> name.startsWith("migration/oracle/")),
+                "Oracle review-only migration must not produce executable Flyway SQL");
+
+        // These five selected DBMS have an executable schema difference for both tables.
+        // MariaDB has no metadata repository in this fixture and is verified above.
         for (DatabasePlatform platform : List.of(
-                DatabasePlatform.ORACLE, DatabasePlatform.POSTGRESQL,
-                DatabasePlatform.DB2_ZOS, DatabasePlatform.DB2_LUW,
-                DatabasePlatform.SQLSERVER, DatabasePlatform.MYSQL)) {
+                DatabasePlatform.POSTGRESQL, DatabasePlatform.DB2_ZOS,
+                DatabasePlatform.DB2_LUW, DatabasePlatform.SQLSERVER, DatabasePlatform.MYSQL)) {
             String prefix = "migration/" + platform.commandLineName() + "/";
             assertTrue(entries.keySet().stream().anyMatch(name ->
-                    name.startsWith(prefix) && name.endsWith("__FEE_REGULATORY_RULE_ALTER.sql")));
+                            name.startsWith(prefix) && name.endsWith("__FEE_REGULATORY_RULE_ALTER.sql")),
+                    "Missing executable REGULATORY_RULE migration for " + platform);
             assertTrue(entries.keySet().stream().anyMatch(name ->
-                    name.startsWith(prefix) && name.endsWith("__FEE_FEE_VERSION_ALTER.sql")));
+                            name.startsWith(prefix) && name.endsWith("__FEE_FEE_VERSION_ALTER.sql")),
+                    "Missing executable FEE_VERSION migration for " + platform);
         }
     }
 
@@ -440,4 +463,14 @@ class SchemaForgeEaPerTableOutputTest {
         }
         return entries;
     }
+    /** Keep the expected contract unchanged while reporting the entire ZIP inventory on mismatch. */
+    private static void assertArtifactCount(int expected, Map<String, byte[]> entries) {
+        List<String> paths = entries.keySet().stream().sorted().toList();
+        assertEquals(expected, entries.size(),
+                () -> "Unexpected artifact count: expected=" + expected
+                        + ", actual=" + entries.size()
+                        + "\nActual ZIP entries:\n"
+                        + String.join("\n", paths));
+    }
+
 }

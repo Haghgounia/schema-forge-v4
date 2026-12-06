@@ -44,7 +44,7 @@ public final class DefaultCheckCompatibilityValidator {
                         continue;
                     }
                     issues.add(new ValidationIssue(
-                            "WARNING",
+                            "ERROR",
                             "DEFAULT_CHECK_INCOMPATIBLE",
                             columnPath(table, column),
                             "Default " + column.defaultValue().expression()

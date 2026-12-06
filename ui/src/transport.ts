@@ -71,6 +71,19 @@ export async function fetchResponse(path: string, options: HttpOptions = {}): Pr
     if (response.status === 401 && token) {
       throw new ApiError(401, 'The selected metadata connection expired. Disconnect and connect again.');
     }
+    // EA generation can reject a structurally recognized XMI during physical
+    // FK/CHECK validation. Reveal only the established parser diagnostic, not
+    // arbitrary backend exception text (which may contain secrets).
+    if (response.status === 400 && /^\/api\/v1\/generate\/ea-xml(?:\?|$)/.test(path)) {
+      const detail = await response.clone().json().catch(() => null) as
+        {contract?: string; code?: string; message?: string} | null;
+      const message = typeof detail?.message === 'string' ? detail.message.trim() : '';
+      if (detail?.contract === 'schemaforge-rest-error/v1' && detail.code === 'INVALID_REQUEST'
+          && /^(?:EA XMI 2\.1 |EA table [A-Z0-9_$#]+ |EA_UNIQUE_KEY_DEFINITION_CONFLICT\|)/.test(message)
+          && !/[\r\n\x00-\x1f]/.test(message)) {
+        throw new ApiError(400, `EA/XMI: ${message.slice(0, 480)}`);
+      }
+    }
     // For this bounded, read-only cohort endpoint, preserve only the expected
     // missing-table diagnostic (its identifiers were supplied by the caller).
     if (response.status === 400 && path === '/api/v1/conformance/selected/tables') {

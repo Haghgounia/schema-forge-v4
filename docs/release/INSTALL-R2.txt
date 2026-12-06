@@ -1,0 +1,41 @@
+SchemaForge V4 EA FK Collision Recovery - Acceptance Gate R2 (2026-11-14)
+
+Purpose: Repair the acceptance test hard-coded for the earlier Customer
+Matched_v0_6.xml (540 FKs / 40 recovery warnings). The user selected a
+DIFFERENT Customer XMI named All_EA_FK_Fixed_v0_6.xml and observed 573 FKs.
+
+This R2 delta modifies ONLY:
+  src/test/java/com/behsazan/schemaforge/specification/parser/ea/EaFkNameCollisionDeterministicRecoveryTest.java
+  scripts/accept-ea-fk-collision-20261114.cmd
+  scripts/verify-ea-fk-collision-20261114.py
+
+NO src/main Java classes are modified. Keep the R1 Parser fix and previous
+R3 validation-scope fix installed. Back up locally modified versions of the
+three files above before extracting with overwrite at E:\Git\schema-forge.
+
+Run strict JUnit acceptance against the new user-fixed XMI:
+
+  cd /d E:\Git\schema-forge
+  call scripts\accept-ea-fk-collision-20261114.cmd "D:\Sample-Docs\Enterprise Archicture\Bank_Mellat_Customer_All_EA_FK_Fixed_v0_6.xml" 573
+
+The optional third argument is the exact expected count of recovered-name
+warnings IF it is independently known. Do not assume 40 for revised files.
+
+The test checks 356 tables, >=540 FKs (and exactly 573 if supplied), zero
+EA_FK_ASSOCIATION_CONFLICT, zero structural ambiguity warnings, unique
+FK names per table, resolvable target tables/columns, and referenced PK/UK.
+It prints the observed FK/warning counts for auditing.
+
+Once successful, restart the backend, regenerate the same XMI for 7 DBMS,
+and run the ZIP verifier with an exact expected count:
+
+  py -3 scripts\verify-ea-fk-collision-20261114.py "D:\path\to\NEW.zip" --expected-fks 573
+
+Run for the earlier original Matched cohort (strict previous baseline):
+
+  call scripts\accept-ea-fk-collision-20261114.cmd "D:\path\to\Bank_Mellat_Customer_EA_XMI_1_1_Matched_v0_6.xml" 540 40
+  py -3 scripts\verify-ea-fk-collision-20261114.py "D:\path\to\NEW_MATCHED.zip" --expected-fks 540 --expected-recoveries 40
+
+Do NOT claim production DBMS acceptance from these static checks. R2 does not
+fix the SQL Server type mismatch, duplicate UK definitions, or cross-file
+Reference/Operational model-federation behavior.

@@ -1,3 +1,5 @@
+import FormStatus from '../components/FormStatus';
+import {useEphemeralDraft} from '../useEphemeralDraft';
 import { lazy, Suspense, useEffect, useState, type FormEvent } from 'react';
 import { coreApi, type DiagramInput } from '../coreApi';
 import {getActiveMetadataConnection, saveDownload} from '../transport';
@@ -11,18 +13,18 @@ const RenderedDiagram = lazy(() => import('../components/RenderedDiagram'));
 type Props = {activeConnection:ActiveMetadataConnection|null; connectionSessions:ActiveMetadataConnection[];
   onSelectConnection:(value:ActiveMetadataConnection|null)=>void; onGoConnections:()=>void};
 export default function DiagramView({activeConnection,connectionSessions,onSelectConnection,onGoConnections}:Props) {
-  const [inputMode,setInputMode] = useState<'database'|'file'>('database');
+  const [inputMode,setInputMode] = useEphemeralDraft<'database'|'file'>('DiagramView.inputMode', 'database');
   const [liveSchema,setLiveSchema] = useState('');
   const [liveTable,setLiveTable] = useState('');
-  const [liveScope,setLiveScope] = useState<'schema'|'table'>('schema');
+  const [liveScope,setLiveScope] = useEphemeralDraft<'schema'|'table'>('DiagramView.liveScope', 'schema');
   const [file, setFile] = useState<File|null>(null);
-  const [type, setType] = useState<DiagramInput['type']>('er');
-  const [scope, setScope] = useState<DiagramInput['scope']>('all');
-  const [schema, setSchema] = useState('');
-  const [root, setRoot] = useState('');
-  const [selected, setSelected] = useState('');
-  const [depth, setDepth] = useState(1);
-  const [flags, setFlags] = useState({
+  const [type, setType] = useEphemeralDraft<DiagramInput['type']>('DiagramView.type', 'er');
+  const [scope, setScope] = useEphemeralDraft<DiagramInput['scope']>('DiagramView.scope', 'all');
+  const [schema, setSchema] = useEphemeralDraft('DiagramView.schema', '');
+  const [root, setRoot] = useEphemeralDraft('DiagramView.root', '');
+  const [selected, setSelected] = useEphemeralDraft('DiagramView.selected', '');
+  const [depth, setDepth] = useEphemeralDraft('DiagramView.depth', 1);
+  const [flags, setFlags] = useEphemeralDraft('DiagramView.flags', {
     includeColumns: true, includeDataTypes: true, includePrimaryKeys: true,
     includeForeignKeys: true, includeLogicalForeignKeys: false,
   });
@@ -121,7 +123,7 @@ export default function DiagramView({activeConnection,connectionSessions,onSelec
         <div className="form-actions"><button type="submit" className="btn primary"
           disabled={busy || !activeConnection?.token || !liveSchema.trim() || (liveScope==='table'&&!liveTable.trim())}>
           {busy?'در حال خواندن Metadata…':'ساخت نمودار از دیتابیس انتخاب‌شده'}</button></div>
-        {error && <p role="alert" className="message error">{error}</p>}
+        <FormStatus kind="error" message={error} />
       </form>
     </>}
     {inputMode==='file' && <form className="panel content-panel form-stack" onSubmit={submit}>
@@ -162,7 +164,7 @@ export default function DiagramView({activeConnection,connectionSessions,onSelec
       </fieldset>
       <div className="form-actions"><button type="submit" className="btn primary" disabled={busy || !file}>
         {busy ? 'در حال تولید…' : 'تولید و دریافت Mermaid'}</button></div>
-      {error && <p role="alert" className="message error">{error}</p>}
+      <FormStatus kind="error" message={error} />
     </form>}
     <section className="panel content-panel result-block" aria-label="نمایش فایل نمودار موجود">
       <div className="page-heading"><div><h3>نمایش فایل Mermaid یا Graphviz</h3>
@@ -170,7 +172,7 @@ export default function DiagramView({activeConnection,connectionSessions,onSelec
       <label className="field">فایل نمودار
         <input type="file" accept=".mmd,.dot,.gv" onChange={event => void openLocalDiagram(event.target.files?.[0] ?? null)}/>
       </label>
-      {localError && <p role="alert" className="message error">{localError}</p>}
+      <FormStatus kind="error" message={localError} />
       {local && <Suspense fallback={<p className="message neutral" role="status">در حال بارگذاری نمایشگر نمودار…</p>}><RenderedDiagram key={local.filename} source={local.source} engine={local.engine} filename={local.filename}/></Suspense>}
     </section>
     {outputName && <div className="panel content-panel result-block">

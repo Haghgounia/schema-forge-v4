@@ -56,6 +56,17 @@ public final class EnterpriseArchitectXmlParser {
             "([A-Za-z][A-Za-z0-9_$#]*)\\s*=\\s*([A-Za-z][A-Za-z0-9_$#]*)");
     private static final Pattern CHECK_WRAPPER = Pattern.compile(
             "(?is)^CHECK\\s*\\((.*)\\)\\s*;?$");
+    // Explicit Oracle SQL CHECK function; never infer arbitrary prose as executable SQL.
+    private static final Pattern ORACLE_REGEXP_LIKE_CHECK = Pattern.compile(
+            "(?is)^REGEXP_LIKE\\s*\\(\\s*[A-Z][A-Z0-9_$#]*\\s*,\\s*'(?:''|[^'])*'"
+                    + "(?:\\s*,\\s*'(?:''|[^'])*')?\\s*\\)$");
+    // Restricted EA prose grammar. Never interpret arbitrary natural-language CHECK rules.
+    private static final Pattern EA_CHECK_IFF_LITERAL_NULL = Pattern.compile(
+            "(?i)^([A-Z][A-Z0-9_$#]*)\\s*=\\s*('(?:''|[^'])*')\\s+iff\\s+([A-Z][A-Z0-9_$#]*)\\s+IS\\s+NULL$");
+    private static final Pattern EA_CHECK_IFF_NULL_NULL = Pattern.compile(
+            "(?i)^([A-Z][A-Z0-9_$#]*)\\s+IS\\s+NULL\\s+iff\\s+([A-Z][A-Z0-9_$#]*)\\s+IS\\s+NULL$");
+    private static final Pattern EA_CHECK_BOTH_NULL_OR_POPULATED = Pattern.compile(
+            "(?i)^([A-Z][A-Z0-9_$#]*)\\s+and\\s+([A-Z][A-Z0-9_$#]*)\\s+must\\s+be\\s+both\\s+null\\s+or\\s+both\\s+populated$");
     private static final Pattern UML21_SEQUENCE_NEXTVAL = Pattern.compile(
             "(?i)^[A-Z][A-Z0-9_$#]*(?:\\.[A-Z][A-Z0-9_$#]*)?\\.NEXTVAL$");
     private static final Pattern UML21_RULE_PREFIX = Pattern.compile(
@@ -110,7 +121,7 @@ public final class EnterpriseArchitectXmlParser {
             long tablesDiscovered = System.nanoTime();
             if (tableElements.isEmpty()) {
                 throw new IllegalArgumentException(
-                        "No Enterprise Architect table elements were found in XML/XMI: " + fileName);
+                        EaXmiPreflight.fromDocument(document, 0).failureMessage(fileName));
             }
 
             String requestedSchema = schemaOverride == null || schemaOverride.isBlank()
@@ -216,6 +227,20 @@ public final class EnterpriseArchitectXmlParser {
             throw exception;
         } catch (Exception exception) {
             throw new IllegalArgumentException("Unable to parse EA XML/XMI: " + fileName, exception);
+        }
+    }
+
+    /** Inspects both logical and physical XMI without generating DDL or contacting any DBMS. */
+    public EaXmiPreflight.Report inspect(InputStream inputStream) {
+        Objects.requireNonNull(inputStream, "inputStream must not be null");
+        try {
+            Document document = secureFactory().newDocumentBuilder().parse(inputStream);
+            document.getDocumentElement().normalize();
+            EaExtensionIndex extensions = EaExtensionIndex.from(document);
+            int physicalTables = findTableClasses(document, extensions).size();
+            return EaXmiPreflight.fromDocument(document, physicalTables);
+        } catch (Exception exception) {
+            throw new IllegalArgumentException("Unable to inspect EA XML/XMI input", exception);
         }
     }
 
@@ -620,7 +645,78 @@ public final class EnterpriseArchitectXmlParser {
             Element connectorForNames = extensionIndex.nodeFor(association);
             String extensionSourceName = connectorEndpointName(connectorForNames, "source");
             String extensionTargetName = connectorEndpointName(connectorForNames, "target");
-            if (uml21ForeignKey) {
+            // Resolve explicit FKColumns/PKColumns before the portable rule path.
+            // A non-truncated connector name is NOT evidence that an EA connector
+            // uses the portable A.C -> B.K documentation dialect.
+            boolean hasFkColumns = !tag(tags, "FKColumns").isBlank();
+            boolean hasPkColumns = !tag(tags, "PKColumns").isBlank();
+            if (hasFkColumns != hasPkColumns) {
+                throw new IllegalArgumentException("EA XMI 2.1 tagged FK mapping incomplete: "
+                        + attribute(association, "name"));
+            }
+
+            // EA XMI 2.1 can export a physical FK with a truncated connector
+            // name but explicit FKColumns/PKColumns tags. Bind only when these
+            // exact ordered columns identify one source FK and one target PK/UK.
+            // Do not infer from a truncated association name or from a table PK.
+            if (connectorForNames != null && hasFkColumns && hasPkColumns) {
+                EaTable sourceTable = tablesById.get(sourceId);
+                EaTable targetTable = tablesById.get(targetId);
+                List<String> sourceColumns = taggedColumnList(tag(tags, "FKColumns"));
+                List<String> targetColumns = taggedColumnList(tag(tags, "PKColumns"));
+                String associationName = attribute(association, "name");
+                if (sourceTable == null || targetTable == null
+                        || sourceColumns.isEmpty()
+                        || sourceColumns.size() != targetColumns.size()
+                        || !pairs.isEmpty()
+                        || !sourceTable.name().equalsIgnoreCase(extensionSourceName)
+                        || !targetTable.name().equalsIgnoreCase(extensionTargetName)) {
+                    throw new IllegalArgumentException("EA XMI 2.1 tagged FK mapping invalid: "
+                            + associationName);
+                }
+                List<EaOperation> sourceRules = sourceTable.operations().stream()
+                        .filter(operation -> operationKind(operation) == OperationKind.FOREIGN_KEY)
+                        .filter(operation -> sameColumns(operationColumns(operation), sourceColumns))
+                        .toList();
+                List<EaOperation> targetKeys = targetTable.operations().stream()
+                        .filter(operation -> operationKind(operation) == OperationKind.PRIMARY_KEY
+                                || operationKind(operation) == OperationKind.UNIQUE_KEY)
+                        .filter(operation -> sameColumns(operationColumns(operation), targetColumns))
+                        .toList();
+                if (sourceRules.size() != 1 || targetKeys.size() != 1) {
+                    throw new IllegalArgumentException("EA XMI 2.1 tagged FK ambiguous: "
+                            + associationName + " sourceRules=" + sourceRules.size()
+                            + " targetKeys=" + targetKeys.size());
+                }
+                for (int i = 0; i < sourceColumns.size(); i++) {
+                    String src = sourceColumns.get(i);
+                    String dst = targetColumns.get(i);
+                    if (!columnExists(sourceTable.columns(), src)
+                            || !columnExists(targetTable.columns(), dst)) {
+                        throw new IllegalArgumentException("EA XMI 2.1 tagged FK column missing: "
+                                + associationName + " " + src + " -> " + dst);
+                    }
+                    pairs.add(new ColumnPair(src, dst));
+                }
+                sourceOperation = sourceRules.getFirst().name();
+                targetOperation = targetKeys.getFirst().name();
+
+                // If both dialects are supplied, they must not contradict the
+                // authoritative, ordered connector column mapping.
+                String documentedLink = tag(tags, "documentation");
+                if (documentedLink.contains("->")) {
+                    PortableLink link = parseUml21ConnectorMapping(documentedLink, sourceOperation);
+                    if (!sourceTable.name().equalsIgnoreCase(link.source().tableName())
+                            || !targetTable.name().equalsIgnoreCase(link.target().tableName())
+                            || !sameColumns(sourceColumns, link.source().columns())
+                            || !sameColumns(targetColumns, link.target().columns())) {
+                        throw new IllegalArgumentException("EA XMI 2.1 conflicting FK evidence: "
+                                + associationName);
+                    }
+                }
+            }
+
+            if (uml21ForeignKey && pairs.isEmpty()) {
                 // This XMI 2.1 dialect stores FK pairs in connector documentation
                 // (e.g. A.C1,C2 -> B.K1,K2). Enforce that mapping and the owning
                 // FK rule agree rather than silently losing referential integrity.
@@ -749,6 +845,17 @@ public final class EnterpriseArchitectXmlParser {
                 .anyMatch(operation -> operation.name().equalsIgnoreCase(operationName));
     }
 
+    /**
+     * Binds EA associations to an FK operation using source-column identity in
+     * addition to the EA operation name. Native EA exports may truncate two
+     * different FK operation names to the same identifier (and even repeat the
+     * EA GUID). Treating the name as an identity would lose both relationships.
+     *
+     * <p>Never recover an association if source column evidence maps to more
+     * than one operation. A single FK operation associated with multiple
+     * distinct targets remains an error: neither the name nor the columns can
+     * distinguish the intended physical reference.</p>
+     */
     private static Map<String, EaAssociation> indexAssociations(
             Map<String, EaTable> tablesById,
             List<EaAssociation> associations,
@@ -761,47 +868,59 @@ public final class EnterpriseArchitectXmlParser {
                     tablesById, association.sourceTableId(), association.sourceTableName());
             if (sourceTable == null) continue;
 
-            EaOperation exact = sourceTable.operations().stream()
+            List<EaOperation> operations = sourceTable.operations().stream()
                     .filter(operation -> operationKind(operation) == OperationKind.FOREIGN_KEY)
-                    .filter(operation -> !association.sourceOperation().isBlank())
-                    .filter(operation -> operation.name().equalsIgnoreCase(association.sourceOperation()))
-                    .findFirst()
-                    .orElse(null);
-
-            if (exact != null) {
-                bindings.computeIfAbsent(operationKey(sourceTable.xmiId(), exact.name()), ignored -> new ArrayList<>())
-                        .add(new AssociationBinding(sourceTable, exact, association, false));
-                continue;
-            }
-
+                    .toList();
             List<String> sourceColumns = association.columnPairs().stream()
                     .map(ColumnPair::source)
                     .toList();
-            if (sourceColumns.isEmpty()) continue;
-
-            List<EaOperation> candidates = sourceTable.operations().stream()
-                    .filter(operation -> operationKind(operation) == OperationKind.FOREIGN_KEY)
-                    .filter(operation -> sameColumns(
-                            operation.parameters().stream().map(EaParameter::name).toList(),
-                            sourceColumns))
+            List<EaOperation> named = operations.stream()
+                    .filter(operation -> !association.sourceOperation().isBlank())
+                    .filter(operation -> operation.name().equalsIgnoreCase(association.sourceOperation()))
                     .toList();
 
-            if (candidates.size() == 1) {
-                EaOperation operation = candidates.getFirst();
-                bindings.computeIfAbsent(operationKey(sourceTable.xmiId(), operation.name()), ignored -> new ArrayList<>())
-                        .add(new AssociationBinding(
-                                sourceTable, operation, association,
-                                !association.sourceOperation().isBlank()));
-            } else if (candidates.size() > 1) {
+            // If the association declares its source columns, those columns
+            // MUST match the selected operation. A truncated name alone is
+            // insufficient evidence, even when there is only one name match.
+            List<EaOperation> candidates;
+            if (!sourceColumns.isEmpty()) {
+                List<EaOperation> matchingNamed = named.stream()
+                        .filter(operation -> sameColumns(operationColumns(operation), sourceColumns))
+                        .toList();
+                candidates = matchingNamed.isEmpty()
+                        ? operations.stream()
+                                .filter(operation -> sameColumns(operationColumns(operation), sourceColumns))
+                                .toList()
+                        : matchingNamed;
+            } else {
+                // No column evidence: retain legacy name-only recovery ONLY
+                // when exactly one FK operation has that name.
+                candidates = named;
+            }
+
+            if (candidates.size() > 1) {
                 warnings.add("EA_FK_ASSOCIATION_STRUCTURAL_MATCH_AMBIGUOUS|table="
                         + sourceTable.name()
                         + "|associationId=" + association.associationId()
                         + "|associationSourceOperation=" + association.sourceOperation()
                         + "|columns=" + String.join(",", sourceColumns)
                         + "|candidates=" + candidates.stream()
-                                .map(EaOperation::name)
+                                .map(operation -> operation.name() + "["
+                                        + String.join(",", operationColumns(operation)) + "]")
                                 .collect(java.util.stream.Collectors.joining(",")));
+                continue;
             }
+            if (candidates.isEmpty()) continue;
+
+            EaOperation operation = candidates.getFirst();
+            boolean byColumns = !association.sourceOperation().isBlank()
+                    && !operation.name().equalsIgnoreCase(association.sourceOperation());
+            // Source columns are part of the key. Two FK operations whose
+            // source columns differ cannot collide merely because EA reused
+            // their truncated operation name / GUID.
+            bindings.computeIfAbsent(operationKey(sourceTable.xmiId(), operation),
+                            ignored -> new ArrayList<>())
+                    .add(new AssociationBinding(sourceTable, operation, association, byColumns));
         }
 
         Map<String, EaAssociation> result = new HashMap<>();
@@ -821,10 +940,8 @@ public final class EnterpriseArchitectXmlParser {
             }
 
             result.put(entry.getKey(), first.association());
+            List<String> sourceColumns = operationColumns(first.operation());
             if (first.recoveredByColumns()) {
-                List<String> sourceColumns = first.association().columnPairs().stream()
-                        .map(ColumnPair::source)
-                        .toList();
                 warnings.add("EA_FK_ASSOCIATION_OPERATION_MISMATCH_RECOVERED|table="
                         + first.sourceTable().name()
                         + "|foreignKey=" + first.operation().name()
@@ -832,9 +949,25 @@ public final class EnterpriseArchitectXmlParser {
                         + "|associationSourceOperation=" + first.association().sourceOperation()
                         + "|columns=" + String.join(",", sourceColumns));
             }
+            if (first.sourceTable().operations().stream()
+                    .filter(operation -> operationKind(operation) == OperationKind.FOREIGN_KEY)
+                    .filter(operation -> operation.name().equalsIgnoreCase(first.operation().name()))
+                    .count() > 1) {
+                warnings.add("EA_FK_SOURCE_NAME_COLLISION_RECOVERED|table="
+                        + first.sourceTable().name()
+                        + "|foreignKey=" + first.operation().name()
+                        + "|columns=" + String.join(",", sourceColumns)
+                        + "|associationId=" + first.association().associationId()
+                        + "|target=" + firstNonBlank(first.association().targetTableName(),
+                                first.association().targetTableId(), "UNRESOLVED"));
+            }
         }
 
         return result;
+    }
+
+    private static List<String> operationColumns(EaOperation operation) {
+        return operation.parameters().stream().map(EaParameter::name).toList();
     }
 
     private static String associationSignature(EaAssociation association) {
@@ -935,10 +1068,41 @@ public final class EnterpriseArchitectXmlParser {
                     truthy(tag(primaryKey.tags(), "initiallyDeferred"))));
         }
 
+        // A native EA model may define two UNIQUE operations for the same
+        // ordered column set. The canonical naming policy derives names from
+        // columns, not the EA operation name, so emitting both would generate
+        // two physically identical constraints in every SQL dialect.
+        Map<String, EaOperation> uniqueByColumnSignature = new LinkedHashMap<>();
+        warnReusedFkOperationGuids(eaTable, warnings);
         for (EaOperation operation : eaTable.operations()) {
             OperationKind kind = operationKind(operation);
             switch (kind) {
-                case UNIQUE_KEY -> addUniqueKey(builder, operation);
+                case UNIQUE_KEY -> {
+                    if (operation.parameters().isEmpty()) continue;
+                    String signature = operation.parameters().stream()
+                            .map(parameter -> parameter.name().toUpperCase(java.util.Locale.ROOT))
+                            .collect(java.util.stream.Collectors.joining(","));
+                    EaOperation prior = uniqueByColumnSignature.putIfAbsent(signature, operation);
+                    if (prior == null) {
+                        addUniqueKey(builder, operation);
+                    } else if (truthy(tag(prior.tags(), "deferrable"))
+                            == truthy(tag(operation.tags(), "deferrable"))
+                            && truthy(tag(prior.tags(), "initiallyDeferred"))
+                            == truthy(tag(operation.tags(), "initiallyDeferred"))) {
+                        warnings.add("EA_DUPLICATE_UNIQUE_KEY_COLLAPSED|table=" + eaTable.name()
+                                + "|kept=" + prior.name()
+                                + "|duplicate=" + operation.name()
+                                + "|columns=" + signature);
+                    } else {
+                        // Two differing enforcement policies cannot be safely
+                        // collapsed or rendered with the same physical name.
+                        throw new IllegalArgumentException(
+                                "EA_UNIQUE_KEY_DEFINITION_CONFLICT|table=" + eaTable.name()
+                                + "|first=" + prior.name()
+                                + "|second=" + operation.name()
+                                + "|columns=" + signature);
+                    }
+                }
                 case INDEX, UNIQUE_INDEX -> addIndex(builder, operation, kind == OperationKind.UNIQUE_INDEX);
                 case CHECK -> addCheck(builder, eaTable, operation, warnings);
                 case FOREIGN_KEY -> addForeignKey(
@@ -962,10 +1126,19 @@ public final class EnterpriseArchitectXmlParser {
                 tag(operation.tags(), "code")));
         if (expression.isBlank()) {
             String documentation = normalizeDocumentation(tag(operation.tags(), "documentation"));
-            if (looksLikeCheckExpression(documentation)) {
+            if (looksLikeCheckExpression(documentation)
+                    || !recoverDeterministicEaCheckProse(documentation, table).equals(documentation)) {
                 expression = normalizeCheckExpression(documentation);
                 warnings.add("EA_CHECK_EXPRESSION_RECOVERED_FROM_DOCUMENTATION|table="
                         + table.name() + "|check=" + operation.name());
+            }
+        }
+        if (!expression.isBlank()) {
+            String recovered = recoverDeterministicEaCheckProse(expression, table);
+            if (!recovered.equals(expression)) {
+                warnings.add("EA_CHECK_EXPRESSION_RECOVERED_FROM_PROSE|table="
+                        + table.name() + "|check=" + operation.name());
+                expression = recovered;
             }
         }
         if (expression.isBlank()) {
@@ -974,6 +1147,64 @@ public final class EnterpriseArchitectXmlParser {
             return;
         }
         builder.addCheck(new CheckConstraint(Identifier.of(operation.name()), expression));
+    }
+
+    /** Convert only closed, unambiguous row-local predicates from EA prose. */
+    private static String recoverDeterministicEaCheckProse(String expression, EaTable table) {
+        Matcher literalNull = EA_CHECK_IFF_LITERAL_NULL.matcher(expression);
+        if (literalNull.matches() && hasCheckColumns(table, literalNull.group(1), literalNull.group(3))) {
+            String a = literalNull.group(1);
+            String literal = literalNull.group(2);
+            String b = literalNull.group(3);
+            // A nullable left operand makes SQL's three-valued logic ambiguous:
+            // no conversion unless the source model declares it NOT NULL.
+            if (table.columns().stream().filter(c -> c.name().equalsIgnoreCase(a))
+                    .allMatch(c -> !c.nullable())) {
+                return "((" + a + " = " + literal + " AND " + b + " IS NULL) OR ("
+                        + a + " <> " + literal + " AND " + b + " IS NOT NULL))";
+            }
+        }
+        Matcher nullNull = EA_CHECK_IFF_NULL_NULL.matcher(expression);
+        if (nullNull.matches() && hasCheckColumns(table, nullNull.group(1), nullNull.group(2))) {
+            return bothNullOrBothNotNull(nullNull.group(1), nullNull.group(2));
+        }
+        Matcher both = EA_CHECK_BOTH_NULL_OR_POPULATED.matcher(expression);
+        if (both.matches() && hasCheckColumns(table, both.group(1), both.group(2))) {
+            return bothNullOrBothNotNull(both.group(1), both.group(2));
+        }
+        return expression;
+    }
+
+    private static boolean hasCheckColumns(EaTable table, String first, String second) {
+        return table.columns().stream().anyMatch(c -> c.name().equalsIgnoreCase(first))
+                && table.columns().stream().anyMatch(c -> c.name().equalsIgnoreCase(second));
+    }
+
+    private static String bothNullOrBothNotNull(String first, String second) {
+        return "((" + first + " IS NULL AND " + second + " IS NULL) OR ("
+                + first + " IS NOT NULL AND " + second + " IS NOT NULL))";
+    }
+
+    /** Report, but never rewrite, EA GUIDs reused by distinct FK operations. */
+    private static void warnReusedFkOperationGuids(EaTable table, List<String> warnings) {
+        Map<String, List<EaOperation>> byGuid = new LinkedHashMap<>();
+        for (EaOperation operation : table.operations()) {
+            if (operationKind(operation) != OperationKind.FOREIGN_KEY) continue;
+            String guid = tag(operation.tags(), "ea_guid");
+            if (guid == null || guid.isBlank()) continue;
+            byGuid.computeIfAbsent(guid.toUpperCase(java.util.Locale.ROOT),
+                            ignored -> new ArrayList<>())
+                    .add(operation);
+        }
+        for (Map.Entry<String, List<EaOperation>> entry : byGuid.entrySet()) {
+            if (entry.getValue().size() < 2) continue;
+            warnings.add("EA_FK_OPERATION_GUID_REUSED|table=" + table.name()
+                    + "|eaGuid=" + entry.getKey()
+                    + "|foreignKeys=" + entry.getValue().stream()
+                            .map(operation -> operation.name() + "["
+                                    + String.join(",", operationColumns(operation)) + "]")
+                            .collect(java.util.stream.Collectors.joining(",")));
+        }
     }
 
     private static void addUniqueKey(Table.Builder builder, EaOperation operation) {
@@ -1006,7 +1237,7 @@ public final class EnterpriseArchitectXmlParser {
             List<String> warnings) {
 
         EaAssociation association = associationBySourceOperation.get(
-                operationKey(eaTable.xmiId(), operation.name()));
+                operationKey(eaTable.xmiId(), operation));
         if (association == null) {
             if (!hasAssociationConflict(warnings, eaTable.name(), operation.name())) {
                 warnings.add("EA_FK_ASSOCIATION_NOT_FOUND|table=" + eaTable.name()
@@ -1027,19 +1258,58 @@ public final class EnterpriseArchitectXmlParser {
         }
 
         List<String> referencedColumns = List.of();
+        EaOperation declaredTargetKey = null;
         if (target != null) {
-            EaOperation targetOperation = target.operations().stream()
+            declaredTargetKey = target.operations().stream()
                     .filter(candidate -> candidate.name().equalsIgnoreCase(association.targetOperation()))
                     .findFirst().orElse(null);
-            if (targetOperation != null) {
-                referencedColumns = targetOperation.parameters().stream().map(EaParameter::name).toList();
+            if (declaredTargetKey != null) {
+                referencedColumns = operationColumns(declaredTargetKey);
             }
         }
+        List<String> pairTargetColumns = association.columnPairs().stream()
+                .map(ColumnPair::target)
+                .filter(value -> value != null && !value.isBlank())
+                .toList();
+        if (declaredTargetKey != null && !referencedColumns.isEmpty()
+                && !pairTargetColumns.isEmpty()
+                && !sameColumns(referencedColumns, pairTargetColumns)) {
+            // The connector's explicit source->target columns contradict the
+            // named target operation (commonly DST=PK_... on an EA FK that
+            // actually points to a UK). Recover ONLY if the complete pair map
+            // agrees with the FK source operation and targets a declared PK/UK.
+            List<String> pairSourceColumns = association.columnPairs().stream()
+                    .map(ColumnPair::source).toList();
+            EaOperation matchingTargetKey = null;
+            if (target != null && sameColumns(localColumns, pairSourceColumns)
+                    && pairTargetColumns.size() == localColumns.size()) {
+                matchingTargetKey = target.operations().stream()
+                        .filter(candidate -> operationKind(candidate) == OperationKind.PRIMARY_KEY
+                                || operationKind(candidate) == OperationKind.UNIQUE_KEY)
+                        .filter(candidate -> sameColumns(
+                                operationColumns(candidate), pairTargetColumns))
+                        .findFirst().orElse(null);
+            }
+            if (matchingTargetKey == null) {
+                warnings.add("EA_FK_TARGET_KEY_MAPPING_CONFLICT|table=" + eaTable.name()
+                        + "|foreignKey=" + operation.name()
+                        + "|target=" + targetName
+                        + "|declaredTargetKey=" + association.targetOperation()
+                        + "|declaredColumns=" + String.join(",", referencedColumns)
+                        + "|associationColumns=" + String.join(",", pairTargetColumns));
+                return; // Fail closed: never guess or render an invalid FK.
+            }
+            warnings.add("EA_FK_TARGET_KEY_MAPPING_RECOVERED|table=" + eaTable.name()
+                    + "|foreignKey=" + operation.name()
+                    + "|target=" + targetName
+                    + "|declaredTargetKey=" + association.targetOperation()
+                    + "|declaredColumns=" + String.join(",", referencedColumns)
+                    + "|associationColumns=" + String.join(",", pairTargetColumns)
+                    + "|matchedKey=" + matchingTargetKey.name());
+            referencedColumns = pairTargetColumns;
+        }
         if (referencedColumns.isEmpty()) {
-            referencedColumns = association.columnPairs().stream()
-                    .map(ColumnPair::target)
-                    .filter(value -> value != null && !value.isBlank())
-                    .toList();
+            referencedColumns = pairTargetColumns;
         }
         if (referencedColumns.isEmpty() && target != null && !localColumns.isEmpty()) {
             int localArity = localColumns.size();
@@ -1613,9 +1883,12 @@ public final class EnterpriseArchitectXmlParser {
         return "XMI_1_X";
     }
 
-    private static String operationKey(String tableId, String operationName) {
+    private static String operationKey(String tableId, EaOperation operation) {
         return firstNonBlank(tableId, "").toUpperCase(Locale.ROOT) + "|"
-                + firstNonBlank(operationName, "").toUpperCase(Locale.ROOT);
+                + operation.name().toUpperCase(Locale.ROOT) + "|"
+                + operationColumns(operation).stream()
+                        .map(column -> column.toUpperCase(Locale.ROOT))
+                        .collect(java.util.stream.Collectors.joining(","));
     }
 
     private static String logicalTableKey(EaTable table) {
@@ -1745,7 +2018,8 @@ public final class EnterpriseArchitectXmlParser {
     private static boolean looksLikeCheckExpression(String value) {
         if (value == null || value.isBlank()) return false;
         String normalized = " " + value.trim().toUpperCase(Locale.ROOT).replaceAll("\\s+", " ") + " ";
-        return normalized.contains(" IN ")
+        return ORACLE_REGEXP_LIKE_CHECK.matcher(value.trim()).matches()
+                || normalized.contains(" IN ")
                 || normalized.contains(" IS ")
                 || normalized.contains(" LIKE ")
                 || normalized.contains(" BETWEEN ")

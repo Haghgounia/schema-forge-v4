@@ -1,0 +1,46 @@
+SCHEMAFORGE V4 - EA FK NAME COLLISION FIX R1 (2026-11-14)
+
+Applies after the previously accepted R3 EA Validation Scope fix.
+Baseline source: schema-forge-v4-2026-11-14-0949.zip, pom.xml version 4.0.1.
+
+WHAT CHANGES:
+  - Distinguishes same-name FK operations using exact source-column mapping.
+  - Recovers the 40 omitted Customer FKs and retains 500 previously mapped FKs.
+  - Keeps fail-closed on truly ambiguous mappings.
+  - Adds structured recoverability warnings.
+
+INSTALL:
+  1. Save a copy of BOTH existing Java source files, or commit your work.
+  2. Extract this ZIP into E:\Git\schema-forge with overwrite enabled.
+  3. Confirm local changes in these files are not being lost.
+  4. Run the following commands (replace XML path):
+
+     cd /d E:\Git\schema-forge
+     call scripts\accept-ea-fk-collision-20261114.cmd "E:\path\to\Bank_Mellat_Customer_EA_XMI_1_1_Matched_v0_6.xml"
+
+  5. Reboot/restart the running Backend to ensure the edited class is loaded.
+  6. Re-export the ORIGINAL COMBINED 356-table XMI on all seven platforms.
+  7. Verify newly generated ZIP:
+
+     py -3 scripts\verify-ea-fk-collision-20261114.py "E:\path\to\new-output.zip"
+
+EXPECTED FOR TARGETED TESTS:
+  9 tests run, failures 0, errors 0, skipped 0 (when the XML path is supplied).
+
+IMPORTANT:
+  - This delta does not include or replace R3 EaGenerationOrchestrator.
+  - No claim of live DBMS execution or full Maven testing in this environment.
+  - SQL Server type-mismatch and duplicate unique keys remain independent issues.
+  - Multi-input EA federation is not included; separate split XMLs omit cross-group FKs.
+
+SOURCING / LOCAL FILE SAFETY:
+  The complete Java files were based on the following pre-patch SHA256 checksums.
+  If your local files contain additional newer changes, do NOT overwrite them blindly.
+  EnterpriseArchitectXmlParser.java:
+    992c2f72140c59b50312445522b827d681d06b1cfc7c28bdd25705918d619d38
+  SqlIssueCatalog.java:
+    52892cffbaee48237c7da4f91188b966f23b4a7079b1af97521175e09a96a686
+
+REVIEW:
+  docs/releases/EA_FK_Name_Collision_Deterministic_Recovery_20261114.md
+  docs/releases/EA_FK_Name_Collision_40_Recovered_20261114.csv

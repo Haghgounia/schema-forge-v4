@@ -31,6 +31,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -293,10 +294,11 @@ public final class DocumentGenerationOrchestrator {
         // Metadata is queried once per database output. The same request-scoped repository
         // is reused by migration, comparison and CRUD so live-table/schema caches survive phases.
         Map<DatabasePlatform, MetadataRepository> requestRepositories = new EnumMap<>(DatabasePlatform.class);
+        Set<DatabasePlatform> crudSafePlatforms = EnumSet.copyOf(platforms);
+        InputSqlSafetyValidator safetyValidator = new InputSqlSafetyValidator();
+        DbaReviewSqlWriter reviewWriter = new DbaReviewSqlWriter();
         for (DatabasePlatform platform : DatabasePlatform.values()) {
-            if (!platforms.contains(platform)) {
-                continue;
-            }
+            if (!platforms.contains(platform)) continue;
             Dialect dialect = DialectFactory.create(platform, numericMappingStrategy);
             MetadataRepository repository = FailureIsolatingMetadataRepository.wrap(
                     platform, metadataRepositoryResolver.resolve(platform));
@@ -306,33 +308,68 @@ public final class DocumentGenerationOrchestrator {
             comparisonArtifactProducer.preloadLiveTables(schema, repository, metadata);
             metadata.issues().stream()
                     .map(issue -> new ValidationIssue(
-                            issue.severity(),
-                            issue.code(),
+                            issue.severity(), issue.code(),
                             "dialects." + platform.commandLineName() + "." + issue.path(),
                             "[" + platform.name() + "] " + issue.message()))
                     .forEach(jsonIssues::add);
 
-            String sql = new DdlGenerator(dialect).withGlossaryHints(ddlHints)
-                    .generate(schema, report, metadata);
-            Path ddlRelativePath = artifactNamingPolicy.ddlRelativePath(baseName, platform, timestamp);
-            String sqlFileName = ddlRelativePath.getFileName().toString();
-            requireValidDdl(platform, sql, sqlFileName);
-            Path ddlPath = output.resolve(ddlRelativePath);
-            Files.createDirectories(ddlPath.getParent());
-            Files.writeString(ddlPath, sql, StandardCharsets.UTF_8);
-            context.ledger().generated(context, ArtifactType.DDL, platform,
-                    baseName, ArtifactPaths.relative(output, ddlPath),
-                    "application/sql", "DdlGenerator");
+            List<ValidationIssue> safetyIssues = safetyValidator.validate(platform, dialect, schema);
+            jsonIssues.addAll(safetyIssues);
+            ValidationReport platformReport = InputSqlSafetyValidator.merge(report, safetyIssues);
+            List<ValidationIssue> blockers = platformReport.issues().stream()
+                    .filter(issue -> "ERROR".equalsIgnoreCase(issue.severity())).toList();
+            if (!blockers.isEmpty()) {
+                // Word outputs are one DDL script per platform, not one per table.
+                // Therefore the entire script is blocked when any table has an ERROR.
+                crudSafePlatforms.remove(platform);
+                context.ledger().blocked(context, ArtifactType.DDL, platform,
+                        baseName, "DdlGenerator", "INPUT_VALIDATION_BLOCKED: "
+                                + blockers.getFirst().code() + ": " + blockers.getFirst().message());
+                reviewWriter.write(output, context, platform, baseName, blockers);
+            } else {
+                try {
+                    String sql = new DdlGenerator(dialect).withGlossaryHints(ddlHints)
+                            .generate(schema, platformReport, metadata);
+                    Path ddlRelativePath = artifactNamingPolicy.ddlRelativePath(baseName, platform, timestamp);
+                    requireValidDdl(platform, sql, ddlRelativePath.getFileName().toString());
+                    Path ddlPath = output.resolve(ddlRelativePath);
+                    Files.createDirectories(ddlPath.getParent());
+                    Files.writeString(ddlPath, sql, StandardCharsets.UTF_8);
+                    context.ledger().generated(context, ArtifactType.DDL, platform,
+                            baseName, ArtifactPaths.relative(output, ddlPath),
+                            "application/sql", "DdlGenerator");
+                } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException exception) {
+                    crudSafePlatforms.remove(platform);
+                    String message = exception.getMessage() == null ? exception.getClass().getSimpleName()
+                            : exception.getMessage().replace('\r', ' ').replace('\n', ' ');
+                    List<ValidationIssue> renderIssues = new ArrayList<>();
+                    for (com.behsazan.schemaforge.domain.model.Table table : schema.tables()) {
+                        renderIssues.add(new ValidationIssue("ERROR", "DDL_RENDER_REJECTED",
+                                "tables." + table.qualifiedName().name().value(),
+                                "Target " + platform.commandLineName() + " rejected SQL generation: " + message));
+                    }
+                    if (renderIssues.isEmpty()) {
+                        renderIssues.add(new ValidationIssue("ERROR", "DDL_RENDER_REJECTED", "schema",
+                                "Target " + platform.commandLineName() + " rejected SQL generation: " + message));
+                    }
+                    jsonIssues.addAll(renderIssues);
+                    platformReport = InputSqlSafetyValidator.merge(platformReport, renderIssues);
+                    context.ledger().blocked(context, ArtifactType.DDL, platform, baseName,
+                            "DdlGenerator", "DDL_RENDER_REJECTED: " + message);
+                    reviewWriter.write(output, context, platform, baseName, renderIssues);
+                }
+            }
 
-            // CREATE DDL is always emitted first, even when the live table already exists.
-            // ALTER/Flyway output is an additional artifact and never replaces the CREATE script.
-            migrationArtifactProducer.writeMigrationArtifacts(schema, repository, output, platform, context);
+            // The validation report must reach migration too. A blocked CREATE must not
+            // leak a known-bad table as executable Flyway ALTER SQL.
+            migrationArtifactProducer.writeMigrationArtifacts(
+                    schema, repository, output, platform, context, platformReport);
             comparisonArtifactProducer.writeComparisonWorkbooks(
                     schema, repository, metadata, output, timestamp, platform, dialect, context);
         }
 
         crudArtifactProducer.writeMetadataCrudArtifacts(
-                schema, output, baseName, timestamp, context, platforms, requestRepositories);
+                schema, output, baseName, timestamp, context, crudSafePlatforms, requestRepositories);
         diagramArtifactProducer.writeMermaidArtifact(schema, output, baseName, timestamp, context);
         diagramArtifactProducer.writeGraphvizArtifact(schema, output, baseName, timestamp, context);
         diagramArtifactProducer.writeConceptualErdArtifacts(schema, output, baseName, timestamp, context);
